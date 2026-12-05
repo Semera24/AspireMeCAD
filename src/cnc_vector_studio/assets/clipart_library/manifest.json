@@ -1,0 +1,68 @@
+{
+  "version": 1,
+  "entries": [
+    {
+      "entry_id": "builtin_single_carved_medallion",
+      "name": "Single Carved Medallion",
+      "category": "Medallions & Rosettes",
+      "filename": "single-carved-medallion-2048.png",
+      "source_url": "https://freealphas.com/a/single-carved-medallion/",
+      "license_text": "CC0 1.0 Universal (Public Domain Dedication) \u2014 https://creativecommons.org/publicdomain/zero/1.0/",
+      "file_format": "PNG",
+      "bit_depth": "16-bit",
+      "dimensions_px": [
+        2048,
+        2048
+      ],
+      "default_width_mm": 140.0,
+      "default_height_mm": 140.0,
+      "default_relief_height_mm": 4.0,
+      "notes": "Small raised ornament suitable for an open center area.",
+      "source": "builtin",
+      "asset_relpath": "assets/single-carved-medallion-2048.png",
+      "thumb_relpath": "thumbs/single-carved-medallion-2048.png"
+    },
+    {
+      "entry_id": "builtin_full_scroll_wreath",
+      "name": "Full Scroll Wreath",
+      "category": "Wreaths & Borders",
+      "filename": "full-scroll-wreath-2048.png",
+      "source_url": "https://freealphas.com/a/full-scroll-wreath/",
+      "license_text": "CC0 1.0 Universal (Public Domain Dedication) \u2014 https://creativecommons.org/publicdomain/zero/1.0/",
+      "file_format": "PNG",
+      "bit_depth": "16-bit",
+      "dimensions_px": [
+        2048,
+        2048
+      ],
+      "default_width_mm": 210.0,
+      "default_height_mm": 210.0,
+      "default_relief_height_mm": 3.5,
+      "notes": "Scrollwork border suitable for framing a central figure or medallion.",
+      "source": "builtin",
+      "asset_relpath": "assets/full-scroll-wreath-2048.png",
+      "thumb_relpath": "thumbs/full-scroll-wreath-2048.png"
+    },
+    {
+      "entry_id": "builtin_full_corner_scroll",
+      "name": "Full Corner Scroll",
+      "category": "Corners & Scrolls",
+      "filename": "full-corner-scroll-2048.png",
+      "source_url": "https://freealphas.com/a/full-corner-scroll/",
+      "license_text": "CC0 1.0 Universal (Public Domain Dedication) \u2014 https://creativecommons.org/publicdomain/zero/1.0/",
+      "file_format": "PNG",
+      "bit_depth": "16-bit",
+      "dimensions_px": [
+        2048,
+        2048
+      ],
+      "default_width_mm": 110.0,
+      "default_height_mm": 110.0,
+      "default_relief_height_mm": 3.5,
+      "notes": "Corner or transition scroll ornament.",
+      "source": "builtin",
+      "asset_relpath": "assets/full-corner-scroll-2048.png",
+      "thumb_relpath": "thumbs/full-corner-scroll-2048.png"
+    }
+  ]
+}
