@@ -16,8 +16,9 @@ from pathlib import Path
 from typing import Any, Callable
 
 import numpy as np
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtWidgets import (
+    QAbstractItemView,
     QCheckBox,
     QComboBox,
     QDoubleSpinBox,
@@ -92,6 +93,8 @@ class ComponentAssemblyPanel(QWidget):
         canvas.component_changed_live.connect(self._on_canvas_changed_live)
         canvas.component_transform_finished.connect(self._on_canvas_transform_finished)
         canvas.cursor_mm_moved.connect(self.update_cursor_mm)
+        if hasattr(canvas, "orbit_angles_changed"):
+            canvas.orbit_angles_changed.connect(self._on_orbit_angles_changed)
 
     def _build_ui(self) -> None:
         outer = QVBoxLayout(self)
@@ -139,6 +142,30 @@ class ComponentAssemblyPanel(QWidget):
         vrow.addWidget(self.btn_view_back, 1)
         vrow.addWidget(self.btn_view_xray, 1)
         lay.addLayout(vrow)
+
+        # 3D Orbit + Side Profile + Wood & Depth Setup Popup
+        vrow2 = QHBoxLayout()
+        vrow2.setSpacing(3)
+        self.btn_view_orbit = QPushButton("3D Orbit")
+        self.btn_view_orbit.setCheckable(True)
+        self.btn_view_orbit.setMinimumWidth(0)
+        self.btn_view_orbit.setToolTip("Rotate and tilt the assembled 3D cross freely (drag to rotate, scroll to zoom).")
+        self.btn_view_orbit.clicked.connect(self._toggle_orbit_3d)
+
+        self.btn_view_side = QPushButton("Side View")
+        self.btn_view_side.setMinimumWidth(0)
+        self.btn_view_side.setToolTip("Tilt the assembled 3D cross to a low side profile (14° pitch) to inspect relief height.")
+        self.btn_view_side.clicked.connect(self._show_side_profile_3d)
+
+        self.btn_wood_setup = QPushButton("Wood & Depth…")
+        self.btn_wood_setup.setMinimumWidth(0)
+        self.btn_wood_setup.setToolTip("Set board thickness (e.g. 25 mm / 30 mm) and see plain-English diagram of Front Relief, Solid Wood Web, Back Relief, and Edge Blend.")
+        self.btn_wood_setup.clicked.connect(self.open_wood_depth_setup_dialog)
+
+        vrow2.addWidget(self.btn_view_orbit, 1)
+        vrow2.addWidget(self.btn_view_side, 1)
+        vrow2.addWidget(self.btn_wood_setup, 1)
+        lay.addLayout(vrow2)
 
         # 1. Components List & Generic Import / Set Actions
         grp_list = QGroupBox("1. 3D Components")
@@ -217,23 +244,49 @@ class ComponentAssemblyPanel(QWidget):
 
         tx_row = QHBoxLayout()
         tx_row.setSpacing(4)
-        self.btn_apply_tx = QPushButton("✓ Apply")
+        self.btn_apply_tx = QPushButton("✓ Applied")
         self.btn_apply_tx.setMinimumWidth(0)
         self.btn_apply_tx.setEnabled(False)
-        self.btn_apply_tx.setStyleSheet("background:#15803d; color:white; font-weight:700; padding:4px; border-radius:4px;")
+        self.btn_apply_tx.setStyleSheet(
+            "QPushButton { background:#15803d; color:white; font-weight:700; padding:4px; border-radius:4px; }"
+            "QPushButton:disabled { background:#cbd5e1; color:#64748b; font-weight:600; }"
+        )
         self.btn_apply_tx.clicked.connect(self.apply_pending_edit)
         self.btn_cancel_tx = QPushButton("✕ Cancel")
         self.btn_cancel_tx.setMinimumWidth(0)
         self.btn_cancel_tx.setEnabled(False)
+        self.btn_cancel_tx.setStyleSheet(
+            "QPushButton { background:#b91c1c; color:white; font-weight:700; padding:4px; border-radius:4px; }"
+            "QPushButton:disabled { background:#e2e8f0; color:#94a3b8; font-weight:600; }"
+        )
         self.btn_cancel_tx.clicked.connect(self.cancel_pending_edit)
         tx_row.addWidget(self.btn_apply_tx, 1)
         tx_row.addWidget(self.btn_cancel_tx, 1)
         ll.addLayout(tx_row)
 
+        self.lbl_confirm_banner = QLabel("")
+        self.lbl_confirm_banner.setWordWrap(True)
+        self.lbl_confirm_banner.hide()
+        ll.addWidget(self.lbl_confirm_banner)
+        self._confirm_timer = QTimer(self)
+        self._confirm_timer.setSingleShot(True)
+        self._confirm_timer.timeout.connect(self.lbl_confirm_banner.hide)
+
         self.list_comps = QListWidget()
         self.list_comps.setMinimumHeight(110)
+        self.list_comps.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
+        self.list_comps.setToolTip("Click to select one piece, or Shift+Click / Cmd+Click to select multiple pieces for batch height & blend setup.")
         self.list_comps.currentRowChanged.connect(self._on_list_selected)
         ll.addWidget(self.list_comps)
+
+        sel_all_row = QHBoxLayout()
+        sel_all_row.setSpacing(3)
+        self.btn_select_all_face = QPushButton("Select All on Active Face")
+        self.btn_select_all_face.setMinimumWidth(0)
+        self.btn_select_all_face.setToolTip("Select all components on the active face (FRONT or BACK) so you can apply the same Relief Height and Edge Blend to all at once.")
+        self.btn_select_all_face.clicked.connect(self.select_all_on_active_face)
+        sel_all_row.addWidget(self.btn_select_all_face, 1)
+        ll.addLayout(sel_all_row)
 
         act_row = QHBoxLayout()
         act_row.setSpacing(3)
@@ -320,6 +373,36 @@ class ComponentAssemblyPanel(QWidget):
         align_row.addWidget(self.btn_align_both, 1)
         ef.addRow("Align:", align_row)
 
+        # Reference Component Guide Lines & 1-Click Symmetry (e.g., match St. John to Standing Mary)
+        self.combo_ref_comp = QComboBox()
+        self.combo_ref_comp.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.combo_ref_comp.setMinimumContentsLength(10)
+        self.combo_ref_comp.setToolTip(
+            "Pick another component on this face (e.g., Standing Mary) to display live guide lines\n"
+            "(Top / Center Y / Bottom + Mirror X) and unlock 1-click Align Y, Mirror X, and Match H."
+        )
+        self.combo_ref_comp.currentIndexChanged.connect(self._on_ref_comp_changed)
+        ef.addRow("Ref Guide:", self.combo_ref_comp)
+
+        ref_row = QHBoxLayout()
+        ref_row.setSpacing(3)
+        self.btn_ref_align_y = QPushButton("Align Y")
+        self.btn_ref_align_y.setMinimumWidth(0)
+        self.btn_ref_align_y.setToolTip("Match selected component's vertical Y position to the Reference component.")
+        self.btn_ref_align_y.clicked.connect(lambda: self.align_to_reference("y"))
+        self.btn_ref_mirror_x = QPushButton("Mirror X")
+        self.btn_ref_mirror_x.setMinimumWidth(0)
+        self.btn_ref_mirror_x.setToolTip("Place selected component at the exact opposite mirror X across the cross centerline from the Reference component.")
+        self.btn_ref_mirror_x.clicked.connect(lambda: self.align_to_reference("mirror_x"))
+        self.btn_ref_match_h = QPushButton("Match H")
+        self.btn_ref_match_h.setMinimumWidth(0)
+        self.btn_ref_match_h.setToolTip("Scale selected component proportionally to match the exact height (mm) of the Reference component.")
+        self.btn_ref_match_h.clicked.connect(lambda: self.align_to_reference("match_h"))
+        ref_row.addWidget(self.btn_ref_align_y, 1)
+        ref_row.addWidget(self.btn_ref_mirror_x, 1)
+        ref_row.addWidget(self.btn_ref_match_h, 1)
+        ef.addRow("Match Ref:", ref_row)
+
         sz_row = QHBoxLayout()
         sz_row.setSpacing(3)
         self.spin_w = _spin(1.0, 2000.0, 1.0, 1.0, "", "W ")
@@ -362,9 +445,19 @@ class ComponentAssemblyPanel(QWidget):
         ef.addRow("Base Height:", self.spin_base_h)
 
         self.spin_feather = _spin(0.0, 15.0, 1.5, 0.2, " mm")
-        self.spin_feather.setToolTip("Soft edge transition width (mm) into the surrounding surface.\nScope: Selected component · Changes exported PNG & STL.")
+        self.spin_feather.setToolTip("Soft edge fade width (mm) so the piece blends smoothly into the wood surface with no sharp box step.")
         self.spin_feather.valueChanged.connect(lambda _v: self._on_live_edit("shape"))
         ef.addRow("Edge Blend:", self.spin_feather)
+
+        self.btn_batch_apply = QPushButton("Apply Height && Blend to Selected / All")
+        self.btn_batch_apply.setMinimumWidth(0)
+        self.btn_batch_apply.setToolTip(
+            "Copy the current Relief Height, Base Height, and Edge Blend to all Shift/Cmd-selected pieces\n"
+            "(or all unlocked pieces on this face if only 1 piece is selected)."
+        )
+        self.btn_batch_apply.setStyleSheet("background:#0369a1; color:white; font-weight:700; padding:4px; border-radius:4px;")
+        self.btn_batch_apply.clicked.connect(self.apply_height_blend_to_selected_or_all)
+        ef.addRow(self.btn_batch_apply)
 
         ft_row = QHBoxLayout()
         ft_row.setSpacing(3)
@@ -377,8 +470,8 @@ class ComponentAssemblyPanel(QWidget):
         ef.addRow("Fade / Tilt:", ft_row)
         lay.addWidget(grp_ed)
 
-        # 3. Remaining Wood Safety & Bake / Export
-        grp_out = QGroupBox("3. Geometry Checks && Export")
+        # 3. Wood Thickness Check, Save Relief & Simulate Handoff
+        grp_out = QGroupBox("3. Wood Safety, Save && Simulate")
         ol = QVBoxLayout(grp_out)
         ol.setContentsMargins(8, 10, 8, 8)
         ol.setSpacing(5)
@@ -391,11 +484,23 @@ class ComponentAssemblyPanel(QWidget):
         )
         ol.addWidget(self.lbl_thickness)
 
-        self.btn_bake = QPushButton("Bake Assembled Relief to Project")
+        self.btn_bake = QPushButton("Save Assembled 3D Relief to Project")
         self.btn_bake.setEnabled(False)
-        self.btn_bake.setStyleSheet("background:#0f766e; color:white; font-weight:700; padding:5px; border-radius:4px;")
+        self.btn_bake.setStyleSheet(
+            "QPushButton { background:#0f766e; color:white; font-weight:700; padding:6px; border-radius:4px; }"
+            "QPushButton:disabled { background:#cbd5e1; color:#64748b; }"
+        )
         self.btn_bake.clicked.connect(self.bake_to_project)
         ol.addWidget(self.btn_bake)
+
+        self.btn_go_simulate = QPushButton("Next: Generate && Simulate Carved Wood →")
+        self.btn_go_simulate.setEnabled(False)
+        self.btn_go_simulate.setStyleSheet(
+            "QPushButton { background:#15803d; color:white; font-weight:700; padding:6px; border-radius:4px; }"
+            "QPushButton:disabled { background:#e2e8f0; color:#94a3b8; }"
+        )
+        self.btn_go_simulate.clicked.connect(self.open_toolpaths_and_simulate)
+        ol.addWidget(self.btn_go_simulate)
 
         self.btn_export = QPushButton("Export Assembled Faces (PNG + STL)…")
         self.btn_export.setEnabled(False)
@@ -429,13 +534,18 @@ class ComponentAssemblyPanel(QWidget):
         if self._canvas is not None and self._canvas.isVisible():
             self.refresh_live_canvas()
 
-    def save_to_doc(self) -> None:
+    def save_to_doc(self, *, mark_unbaked: bool = True, bump_rev: bool = True) -> None:
         sess = self._get_session()
         if sess is None or sess.doc is None:
             return
         if not isinstance(sess.doc.relief_model, dict):
             sess.doc.relief_model = {}
         sess.doc.relief_model["assembly_components"] = [c.to_dict() for c in self._components]
+        if mark_unbaked and isinstance(sess.doc.relief_model.get("assembled_relief"), dict):
+            sess.doc.relief_model["assembled_relief"]["baked"] = False
+        if bump_rev:
+            from cnc_vector_studio.cam.pipeline_state import bump_revision
+            bump_revision(sess.doc, "assembly", invalidate_ops=True)
         sess.doc.is_dirty = True
         self.assembly_changed.emit()
 
@@ -449,8 +559,198 @@ class ComponentAssemblyPanel(QWidget):
             btn.blockSignals(True)
             btn.setChecked(key == self._active_view)
             btn.blockSignals(False)
+        if hasattr(self, "btn_view_orbit"):
+            self.btn_view_orbit.blockSignals(True)
+            self.btn_view_orbit.setChecked(False)
+            self.btn_view_orbit.blockSignals(False)
+        if self._canvas is not None and hasattr(self._canvas, "set_orbit_mode"):
+            self._canvas.set_orbit_mode(False)
         self.show_assembly_canvas_requested.emit()
         self.refresh_live_canvas()
+
+    def _toggle_orbit_3d(self, checked: bool) -> None:
+        if self._canvas is None:
+            return
+        self.show_assembly_canvas_requested.emit()
+        self._canvas.set_orbit_mode(bool(checked))
+        if checked:
+            self._refresh_orbit_3d_view()
+        else:
+            self.refresh_live_canvas()
+
+    def _show_side_profile_3d(self) -> None:
+        if self._canvas is None:
+            return
+        self._canvas.orbit_yaw_deg = -24.0
+        self._canvas.orbit_pitch_deg = 14.0
+        self.btn_view_orbit.blockSignals(True)
+        self.btn_view_orbit.setChecked(True)
+        self.btn_view_orbit.blockSignals(False)
+        self._toggle_orbit_3d(True)
+
+    def _on_orbit_angles_changed(self, _yaw: float, _pitch: float) -> None:
+        self._refresh_orbit_3d_view()
+
+    def _refresh_orbit_3d_view(self) -> None:
+        if self._canvas is None or not getattr(self._canvas, "orbit_mode", False):
+            return
+        from cnc_vector_studio.relief.region_layers import render_orbit_3d_clay_rgb
+
+        asm = self._last_assembly or self.compute_assembly()
+        if asm is None:
+            return
+        is_back = self._active_view == "back"
+        z_arr = asm["back_z_mm"] if is_back else asm["front_z_mm"]
+        fg_arr = asm["back_body_mask"] if is_back else asm["body_mask"]
+        max_z = max(1.0, float(asm["back_max_z_mm"] if is_back else asm["front_max_z_mm"]))
+        orb = render_orbit_3d_clay_rgb(
+            z_arr,
+            fg_arr,
+            width_mm=float(asm["canvas_w_mm"]),
+            height_mm=float(asm["canvas_h_mm"]),
+            max_z_mm=max_z,
+            yaw_deg=float(getattr(self._canvas, "orbit_yaw_deg", -28.0)),
+            pitch_deg=float(getattr(self._canvas, "orbit_pitch_deg", 34.0)),
+            light_mode="left",
+            viewer_z_exaggeration=2.0,
+            stock_thickness_mm=float(asm.get("stock_thickness_mm", 25.0)),
+        )
+        self._canvas.set_orbit_image(orb)
+
+    def select_all_on_active_face(self) -> None:
+        target_face = "back" if self._active_view == "back" else "front"
+        self.list_comps.blockSignals(True)
+        self.list_comps.clearSelection()
+        first_row = -1
+        count = 0
+        for row, c in enumerate(self._components):
+            if c.face == target_face:
+                item = self.list_comps.item(row)
+                if item is not None:
+                    item.setSelected(True)
+                    if first_row < 0:
+                        first_row = row
+                    count += 1
+        self.list_comps.blockSignals(False)
+        if first_row >= 0:
+            self.list_comps.setCurrentRow(first_row)
+            self._show_confirm_toast(
+                f"Selected all {count} component(s) on {target_face.upper()} face — adjust Relief Height/Edge Blend, then click 'Apply Height & Blend to Selected / All'.",
+                kind="apply",
+            )
+
+    def apply_height_blend_to_selected_or_all(self) -> None:
+        target_face = "back" if self._active_view == "back" else "front"
+        sel_rows = [idx.row() for idx in self.list_comps.selectedIndexes()]
+        if len(sel_rows) > 1:
+            targets = [self._components[r] for r in sel_rows if 0 <= r < len(self._components) and not self._components[r].locked]
+        else:
+            targets = [c for c in self._components if c.face == target_face and not c.locked]
+        if not targets:
+            self._show_confirm_toast("No unlocked components found on this face.", kind="cancel")
+            return
+        if self._pending_backup is not None:
+            self.apply_pending_edit()
+        self._push_undo()
+        new_z = float(self.spin_z_h.value())
+        new_base = float(self.spin_base_h.value())
+        new_blend = float(self.spin_feather.value())
+        for c in targets:
+            c.shape_height_mm = round(new_z, 2)
+            c.base_height_mm = round(new_base, 2)
+            c.edge_feather_mm = round(new_blend, 2)
+        self.save_to_doc()
+        self._refresh_list()
+        self.refresh_live_canvas()
+        self._show_confirm_toast(
+            f"✓ Applied Relief Height {new_z:.2f} mm, Base {new_base:.2f} mm, Edge Blend {new_blend:.2f} mm to {len(targets)} component(s) (Cmd+Z to Undo).",
+            kind="apply",
+        )
+
+    def open_wood_depth_setup_dialog(self) -> None:
+        from PySide6.QtWidgets import QDialog, QDialogButtonBox
+
+        sess = self._get_session()
+        if sess is None or sess.doc is None:
+            return
+        asm = self._last_assembly or self.compute_assembly()
+        front_z = float(asm["front_max_z_mm"]) if asm else 0.0
+        back_z = float(asm["back_max_z_mm"]) if asm else 0.0
+        stock_t = float(getattr(sess.doc, "stock_thickness_mm", 25.0) or 25.0)
+
+        dlg = QDialog(self)
+        dlg.setWindowTitle("Wood Thickness & Relief Depth Setup")
+        dlg.setMinimumSize(540, 420)
+        v = QVBoxLayout(dlg)
+        v.setContentsMargins(14, 14, 14, 14)
+        v.setSpacing(10)
+
+        guide = QLabel(
+            "<b>How Depth Is Measured on Your Wood Board (mm, NOT cm):</b><br>"
+            "• <b>Wood Thickness (25 mm = 2.5 cm, or 30 mm = 3.0 cm):</b> Total thickness of your timber board.<br>"
+            "• <b>Relief Height (e.g. 4.00 mm):</b> How tall the carved figure stands up from the flat background on that face (0.00 mm = flat background, 4.00 mm = highest peak).<br>"
+            "• <b>Base Height (0.00 mm):</b> Extra solid pedestal underneath the figure before its 3D relief starts.<br>"
+            "• <b>Edge Blend (1.50 mm):</b> Soft fade width around each piece's border so it blends smoothly into the wood with no sharp rectangular step."
+        )
+        guide.setWordWrap(True)
+        guide.setStyleSheet("font-size: 11px; color: #0f172a; background: #f0f9ff; border: 1px solid #bae6fd; border-radius: 6px; padding: 8px;")
+        v.addWidget(guide)
+
+        form = QFormLayout()
+        sp_stock = QDoubleSpinBox()
+        sp_stock.setRange(10.0, 100.0)
+        sp_stock.setDecimals(1)
+        sp_stock.setSingleStep(1.0)
+        sp_stock.setSuffix(" mm")
+        sp_stock.setValue(stock_t)
+        form.addRow("Wood Board Thickness:", sp_stock)
+
+        quick_row = QHBoxLayout()
+        b25 = QPushButton("25 mm (2.5 cm)")
+        b25.clicked.connect(lambda: sp_stock.setValue(25.0))
+        b30 = QPushButton("30 mm (3.0 cm)")
+        b30.clicked.connect(lambda: sp_stock.setValue(30.0))
+        quick_row.addWidget(b25)
+        quick_row.addWidget(b30)
+        form.addRow("Quick Presets:", quick_row)
+        v.addLayout(form)
+
+        lbl_slice = QLabel()
+        lbl_slice.setWordWrap(True)
+        v.addWidget(lbl_slice)
+
+        def _refresh_slice() -> None:
+            t = float(sp_stock.value())
+            web = t - front_z - back_z
+            ok = web >= 10.0
+            bg = "#dcfce7" if ok else "#fee2e2"
+            fg = "#166534" if ok else "#991b1b"
+            bd = "#22c55e" if ok else "#ef4444"
+            lbl_slice.setStyleSheet(f"font-size: 11px; font-weight: 700; color: {fg}; background: {bg}; border: 1.5px solid {bd}; border-radius: 6px; padding: 8px;")
+            lbl_slice.setText(
+                f"Side Cross-Section of Your {t:.1f} mm ({t/10.0:.2f} cm) Board:\n"
+                f"  Top (Front Relief):      {front_z:.2f} mm\n"
+                f"  Middle (Solid Wood Web): {web:.2f} mm   {'✓ SAFE (strong for 900 mm cross)' if ok else '⚠ THIN — use thicker wood or shallower relief!'}\n"
+                f"  Bottom (Back Relief):    {back_z:.2f} mm"
+            )
+
+        sp_stock.valueChanged.connect(lambda _x: _refresh_slice())
+        _refresh_slice()
+
+        bb = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        bb.accepted.connect(dlg.accept)
+        bb.rejected.connect(dlg.reject)
+        v.addWidget(bb)
+
+        if dlg.exec() == QDialog.DialogCode.Accepted:
+            self._push_undo()
+            sess.doc.stock_thickness_mm = round(float(sp_stock.value()), 2)
+            self.save_to_doc()
+            self.refresh_live_canvas()
+            self._show_confirm_toast(
+                f"✓ Wood thickness updated to {sess.doc.stock_thickness_mm:.1f} mm ({sess.doc.stock_thickness_mm/10.0:.2f} cm).",
+                kind="apply",
+            )
 
     def _selected_comp(self) -> ReliefComponentItem | None:
         row = self.list_comps.currentRow()
@@ -485,7 +785,7 @@ class ComponentAssemblyPanel(QWidget):
             v = "👁" if c.visible else "🚫"
             lk = " 🔒" if c.locked else ""
             face_tag = "F" if c.face == "front" else "B"
-            item = QListWidgetItem(f"{v} [{face_tag}]{lk} {c.name}")
+            item = QListWidgetItem(f"{v} [{face_tag}]{lk} {c.name}  · {c.shape_height_mm:.1f}mm")
             item.setData(Qt.ItemDataRole.UserRole, c.component_id)
             if not c.visible:
                 item.setForeground(Qt.GlobalColor.gray)
@@ -507,10 +807,66 @@ class ComponentAssemblyPanel(QWidget):
         if self._pending_backup is not None and self._pending_id != c.component_id:
             self.apply_pending_edit()
         self._sync_controls_from_comp(c)
+        self._refresh_ref_combo()
         if self._active_view != "xray" and self._active_view != c.face:
             self.set_active_view(c.face)
         elif self._canvas is not None:
             self._canvas.set_components(self._components, c.component_id)
+
+    def _refresh_ref_combo(self) -> None:
+        if not hasattr(self, "combo_ref_comp"):
+            return
+        sel = self._selected_comp()
+        prev_ref = str(self.combo_ref_comp.currentData() or "")
+        self.combo_ref_comp.blockSignals(True)
+        self.combo_ref_comp.clear()
+        self.combo_ref_comp.addItem("None (No Ref Guides)", "")
+        if sel is not None:
+            others = [x for x in self._components if x.visible and x.face == sel.face and x.component_id != sel.component_id]
+            for o in others:
+                self.combo_ref_comp.addItem(o.name, o.component_id)
+            idx = self.combo_ref_comp.findData(prev_ref)
+            if idx >= 0:
+                self.combo_ref_comp.setCurrentIndex(idx)
+        self.combo_ref_comp.blockSignals(False)
+        self._on_ref_comp_changed()
+
+    def _on_ref_comp_changed(self) -> None:
+        ref_id = str(self.combo_ref_comp.currentData() or "") if hasattr(self, "combo_ref_comp") else ""
+        if self._canvas is not None and hasattr(self._canvas, "set_reference_component"):
+            self._canvas.set_reference_component(ref_id)
+        has_ref = bool(ref_id)
+        sel = self._selected_comp()
+        can_use = has_ref and sel is not None and not sel.locked and sel.visible
+        for btn in (self.btn_ref_align_y, self.btn_ref_mirror_x, self.btn_ref_match_h):
+            btn.setEnabled(can_use)
+
+    def align_to_reference(self, mode: str) -> None:
+        c = self._selected_comp()
+        ref_id = str(self.combo_ref_comp.currentData() or "") if hasattr(self, "combo_ref_comp") else ""
+        ref = next((x for x in self._components if x.component_id == ref_id), None)
+        if c is None or ref is None or c.locked or not c.visible:
+            return
+        sess = self._get_session()
+        cw = float(sess.doc.physical_width_mm) if (sess and sess.doc and sess.doc.physical_width_mm) else 600.0
+        self._begin_edit_if_needed(c)
+        if mode == "y":
+            c.center_y_mm = round(float(ref.center_y_mm), 2)
+            note = f"Aligned '{c.name}' Y = {c.center_y_mm:.2f} mm (matching '{ref.name}'). Click Apply to keep."
+        elif mode == "mirror_x":
+            c.center_x_mm = round(max(0.0, min(cw, cw - float(ref.center_x_mm))), 2)
+            note = f"Mirrored '{c.name}' X = {c.center_x_mm:.2f} mm across center from '{ref.name}'. Click Apply to keep."
+        elif mode == "match_h":
+            oh = max(1.0, float(c.height_mm))
+            scale = float(ref.height_mm) / oh
+            c.height_mm = round(float(ref.height_mm), 2)
+            c.width_mm = round(max(5.0, float(c.width_mm) * scale), 2)
+            note = f"Matched '{c.name}' Height = {c.height_mm:.2f} mm (same as '{ref.name}'). Click Apply to keep."
+        else:
+            return
+        self._sync_controls_from_comp(c)
+        self.refresh_live_canvas()
+        self._show_confirm_toast(note, kind="apply")
 
     def _sync_controls_from_comp(self, c: ReliefComponentItem) -> None:
         self._syncing = True
@@ -551,9 +907,23 @@ class ComponentAssemblyPanel(QWidget):
     # LIVE EDITING, APPLY / CANCEL, UNDO / REDO
     # =========================================================================
 
+    def _show_confirm_toast(self, message: str, *, kind: str = "apply") -> None:
+        if kind == "cancel":
+            style = "font-size: 10px; font-weight: 700; color: #92400e; background: #fef3c7; border: 1px solid #f59e0b; border-radius: 4px; padding: 4px 6px;"
+        else:
+            style = "font-size: 10px; font-weight: 700; color: #166534; background: #dcfce7; border: 1px solid #22c55e; border-radius: 4px; padding: 4px 6px;"
+        self.lbl_confirm_banner.setStyleSheet(style)
+        self.lbl_confirm_banner.setText(message)
+        self.lbl_confirm_banner.show()
+        self._confirm_timer.start(4000)
+        win = self.window()
+        if win is not None and hasattr(win, "statusBar") and win.statusBar() is not None:
+            win.statusBar().showMessage(message, 5000)
+
     def _set_pending_ui(self, pending: bool) -> None:
         self.btn_apply_tx.setEnabled(pending)
         self.btn_cancel_tx.setEnabled(pending)
+        self.btn_apply_tx.setText("✓ Apply Changes" if pending else "✓ Applied")
 
     def _begin_edit_if_needed(self, c: ReliefComponentItem) -> None:
         if self._pending_backup is not None and self._pending_id == c.component_id:
@@ -565,6 +935,16 @@ class ComponentAssemblyPanel(QWidget):
         self._set_pending_ui(True)
 
     def _on_canvas_selected(self, cid: str) -> None:
+        if not cid:
+            if self._pending_backup is not None:
+                self.apply_pending_edit()
+            self.list_comps.blockSignals(True)
+            self.list_comps.clearSelection()
+            self.list_comps.setCurrentRow(-1)
+            self.list_comps.blockSignals(False)
+            self._clear_and_disable_component_controls()
+            self._refresh_ref_combo()
+            return
         for i, c in enumerate(self._components):
             if c.component_id == cid:
                 self.list_comps.setCurrentRow(i)
@@ -646,6 +1026,7 @@ class ComponentAssemblyPanel(QWidget):
         self.save_to_doc()
         self._refresh_list()
         self.refresh_live_canvas()
+        self._show_confirm_toast(f"✓ Applied changes to '{c.name}' (Cmd+Z to Undo).", kind="apply")
 
     def cancel_pending_edit(self) -> None:
         if self._pending_backup is None:
@@ -660,6 +1041,7 @@ class ComponentAssemblyPanel(QWidget):
             for k in ReliefComponentItem.__dataclass_fields__:
                 setattr(c, k, getattr(restored, k))
             self._sync_controls_from_comp(c)
+            self._show_confirm_toast(f"✕ Cancelled edits — reverted '{c.name}'.", kind="cancel")
         self.refresh_live_canvas()
 
     # =========================================================================
@@ -731,13 +1113,17 @@ class ComponentAssemblyPanel(QWidget):
         return added
 
     def import_components_dialog(self) -> None:
+        from cnc_vector_studio.ui.dialog_dirs import get_last_dialog_dir, remember_dialog_dir
+
+        start_dir = get_last_dialog_dir("assembly_import")
         paths, _ = QFileDialog.getOpenFileNames(
             self,
             "Import 3D Relief Component(s) (PNG / TIFF / STL / OBJ)",
-            "",
+            start_dir,
             "3D Relief Files (*.png *.tif *.tiff *.stl *.obj);;All Files (*)",
         )
         if paths:
+            remember_dialog_dir("assembly_import", paths[0])
             self.import_component_files(paths)
 
     def open_two_rail_sweep_dialog(self) -> None:
@@ -986,10 +1372,13 @@ class ComponentAssemblyPanel(QWidget):
         return item
 
     def load_component_set_dialog(self) -> None:
+        from cnc_vector_studio.ui.dialog_dirs import get_last_dialog_dir, remember_dialog_dir
+
         path, _ = QFileDialog.getOpenFileName(
-            self, "Load Component Set Preset", "", "Component Set (*.component_set.json *.json);;All Files (*)"
+            self, "Load Component Set Preset", get_last_dialog_dir("assembly_set"), "Component Set (*.component_set.json *.json);;All Files (*)"
         )
         if path:
+            remember_dialog_dir("assembly_set", path)
             self.load_component_set_file(path)
 
     def save_component_set_dialog(self) -> None:
@@ -1161,7 +1550,12 @@ class ComponentAssemblyPanel(QWidget):
 
         has_any = bool(asm["has_any_component"])
         self.btn_bake.setEnabled(has_any)
+        self.btn_bake.setText("Save Assembled 3D Relief to Project")
+        if hasattr(self, "btn_go_simulate"):
+            self.btn_go_simulate.setEnabled(has_any)
         self.btn_export.setEnabled(has_any)
+        if self._canvas is not None and getattr(self._canvas, "orbit_mode", False):
+            self._refresh_orbit_3d_view()
 
         if not has_any:
             self.lbl_thickness.setText(
@@ -1266,22 +1660,42 @@ class ComponentAssemblyPanel(QWidget):
         self._canvas.set_cursor_text(f"X {x_mm:.1f}, Y {y_mm:.1f} mm | Front Z: {fz:.2f} | Back Z: {bz:.2f} | Web: {rem:.1f} mm")
 
     def bake_to_project(self) -> dict[str, Any] | None:
+        from cnc_vector_studio.relief.component_assembly import persist_assembled_relief_to_doc
+
         asm = self.compute_assembly()
         sess = self._get_session()
         if asm is None or not asm["has_any_component"] or sess is None or sess.doc is None:
             return None
         self._push_undo()
-        if not isinstance(sess.doc.relief_model, dict):
-            sess.doc.relief_model = {}
-        sess.doc.relief_model["assembled_front_max_z_mm"] = asm["front_max_z_mm"]
-        sess.doc.relief_model["assembled_back_max_z_mm"] = asm["back_max_z_mm"]
-        sess.doc.relief_model["assembled_min_remaining_wood_mm"] = asm["min_remaining_wood_mm"]
-        self.save_to_doc()
+        self.save_to_doc(mark_unbaked=False, bump_rev=False)
+        wdir_val = getattr(sess, "work_dir", None) or getattr(sess, "workspace_dir", None)
+        meta = persist_assembled_relief_to_doc(sess.doc, wdir_val, asm)
+        self.assembly_changed.emit()
         self.lbl_thickness.setText(
-            f"BAKED TO PROJECT · Front {asm['front_max_z_mm']:.2f} mm · Back {asm['back_max_z_mm']:.2f} mm · "
-            f"Min Web: {asm['min_remaining_wood_mm']:.2f} mm"
+            f"✓ RELIEF SAVED (Rev A{meta['assembly_rev']}) · Front {asm['front_max_z_mm']:.2f} mm · Back {asm['back_max_z_mm']:.2f} mm · "
+            f"Min Solid Wood: {asm['min_remaining_wood_mm']:.2f} mm"
+        )
+        self.btn_bake.setText("✓ Assembled 3D Relief Saved")
+        if hasattr(self, "btn_go_simulate"):
+            self.btn_go_simulate.setEnabled(True)
+        self._show_confirm_toast(
+            f"✓ Saved Assembled 3D Relief (Rev A{meta['assembly_rev']})! Next step: click 'Next: Generate & Simulate Carved Wood →' below.",
+            kind="apply",
         )
         return asm
+
+    def open_toolpaths_and_simulate(self) -> None:
+        asm = self.bake_to_project()
+        win = self.window()
+        if win is None:
+            return
+        target_face = "back" if (asm and asm.get("back_has_any") and not asm.get("front_has_any")) else self._active_view
+        if target_face not in ("front", "back"):
+            target_face = "back" if (asm and asm.get("back_has_any")) else "front"
+        if hasattr(win, "workspace_redesign") and hasattr(win.workspace_redesign, "open_preview_toolpaths_workspace"):
+            win.workspace_redesign.open_preview_toolpaths_workspace()
+        if hasattr(win, "toolpath_preview_panel") and hasattr(win.toolpath_preview_panel, "run_assembled_carved_wood_preview"):
+            win.toolpath_preview_panel.run_assembled_carved_wood_preview(face=target_face)
 
     def export_assembled_dialog(self) -> None:
         asm = self.compute_assembly()

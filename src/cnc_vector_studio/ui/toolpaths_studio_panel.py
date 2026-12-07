@@ -212,10 +212,15 @@ class ToolpathsStudioPanel(QWidget):
 
         name_row = QHBoxLayout()
         name_row.setSpacing(4)
-        self.chk_op_on = QCheckBox("Enabled")
+        self.chk_op_on = QCheckBox("Include")
+        self.chk_op_on.setToolTip("Include this toolpath in G-code Export and Preview Included.")
+        self.chk_op_vis = QCheckBox("Visible")
+        self.chk_op_vis.setChecked(True)
+        self.chk_op_vis.setToolTip("Show this toolpath in Preview Visible without removing it from export.")
         self.txt_op_name = QLineEdit()
         self.txt_op_name.setMinimumWidth(0)
         name_row.addWidget(self.chk_op_on)
+        name_row.addWidget(self.chk_op_vis)
         name_row.addWidget(self.txt_op_name, 1)
         f.addRow("Name:", name_row)
 
@@ -587,9 +592,22 @@ class ToolpathsStudioPanel(QWidget):
         self.list_ops.currentRowChanged.connect(self._on_list_row_clicked)
         ll.addWidget(self.list_ops)
 
-        btn_defaults = QPushButton("Load Default Toolpaths")
+        btn_defaults = QPushButton("Generate Recommended Toolpaths")
+        btn_defaults.setToolTip("Detect artwork holes and active Front/Back 3D relief to build an ordered sequence.")
         btn_defaults.clicked.connect(self.populate_default_sequence)
         ll.addWidget(btn_defaults)
+
+        vis_row = QHBoxLayout()
+        vis_row.setSpacing(4)
+        btn_tog_inc = QPushButton("Toggle Include ☑")
+        btn_tog_inc.setToolTip("Toggle whether the selected operation is Included for export & Preview Included.")
+        btn_tog_inc.clicked.connect(self._toggle_selected_included)
+        btn_tog_vis = QPushButton("Toggle Visible 👁")
+        btn_tog_vis.setToolTip("Toggle whether the selected operation is Visible in Preview Visible.")
+        btn_tog_vis.clicked.connect(self._toggle_selected_visible)
+        vis_row.addWidget(btn_tog_inc, 1)
+        vis_row.addWidget(btn_tog_vis, 1)
+        ll.addLayout(vis_row)
 
         lr = QHBoxLayout()
         lr.setSpacing(4)
@@ -603,6 +621,22 @@ class ToolpathsStudioPanel(QWidget):
         lr.addWidget(btn_dn, 1)
         lr.addWidget(btn_del, 1)
         ll.addLayout(lr)
+
+        calc_row = QHBoxLayout()
+        calc_row.setSpacing(4)
+        self.btn_calc_sel = QPushButton("Calc Selected")
+        self.btn_calc_sel.setToolTip("Calculate and validate only the currently selected toolpath.")
+        self.btn_calc_sel.clicked.connect(lambda: self.calculate_operations("selected"))
+        self.btn_calc_vis = QPushButton("Calc Visible")
+        self.btn_calc_vis.setToolTip("Calculate all Visible (👁) toolpaths without touching hidden ones.")
+        self.btn_calc_vis.clicked.connect(lambda: self.calculate_operations("visible"))
+        self.btn_calc_all = QPushButton("Calc All")
+        self.btn_calc_all.setToolTip("Calculate every toolpath in the list regardless of checkboxes.")
+        self.btn_calc_all.clicked.connect(lambda: self.calculate_operations("all"))
+        calc_row.addWidget(self.btn_calc_sel, 1)
+        calc_row.addWidget(self.btn_calc_vis, 1)
+        calc_row.addWidget(self.btn_calc_all, 1)
+        ll.addLayout(calc_row)
 
         tpl_row = QHBoxLayout()
         tpl_row.setSpacing(4)
@@ -619,6 +653,15 @@ class ToolpathsStudioPanel(QWidget):
         tpl_row.addWidget(self.btn_save_tpl, 1)
         tpl_row.addWidget(self.btn_load_tpl, 1)
         ll.addLayout(tpl_row)
+
+        self.btn_quick_test_sim = QPushButton("▶ Test && Simulate Carved Wood (All Toolpaths)")
+        self.btn_quick_test_sim.setToolTip(
+            "One-click test simulation: recalculates all checked toolpaths (roughing, ball-nose finishing, 22-hole cutouts) "
+            "and opens the 3D Carved Wood Simulation preview."
+        )
+        self.btn_quick_test_sim.setStyleSheet("background:#15803d; color:white; font-weight:700; padding:6px; border-radius:4px;")
+        self.btn_quick_test_sim.clicked.connect(self.run_quick_test_simulation)
+        ll.addWidget(self.btn_quick_test_sim)
 
         batch_row = QHBoxLayout()
         batch_row.setSpacing(4)
@@ -717,22 +760,73 @@ class ToolpathsStudioPanel(QWidget):
     def _refresh_ops_list(self) -> None:
         if self._setup is None:
             return
+        from cnc_vector_studio.cam.pipeline_state import is_operation_stale
+
+        sess = self._get_session()
+        doc = getattr(sess, "doc", None) if sess is not None else None
         cur_row = self.list_ops.currentRow()
         self.list_ops.blockSignals(True)
         self.list_ops.clear()
         for op in self._setup.operations:
-            mark = "✓" if op.enabled else "○"
-            st_tag = "NEEDS RECALC" if op.status == "needs_recalc" else op.status.upper()
-            t_str = f"{op.est_time_min:.1f}m" if op.est_time_min > 0 else "—"
+            if doc is not None and is_operation_stale(doc, op):
+                op.status = "stale"
+            inc_mark = "☑" if op.enabled else "☐"
+            vis_mark = "👁" if getattr(op, "visible", True) else "·"
+            st = str(op.status or "pending").lower()
+            if st == "stale":
+                st_tag = "STALE"
+            elif st == "needs_recalc":
+                st_tag = "NEEDS CALC"
+            elif st == "blocked":
+                st_tag = "NO CUT"
+            elif st == "sim_pass":
+                st_tag = "SIM PASS"
+            elif st == "sim_issues":
+                st_tag = "WARNING"
+            else:
+                st_tag = st.upper()
+            t_str = f"{op.est_time_min:.1f}m" if op.est_time_min > 0 else "0m"
             t = self._setup.get_tool(op.tool_id)
             t_lbl = f"{t.name} (Ø{t.diameter_mm:g}mm)" if t is not None else op.tool_id
-            item = QListWidgetItem(f"[{mark}] [{op.face[0].upper()}] {op.name} · {t_lbl} · {t_str} · [{st_tag}]")
+            sel_cnt = len(getattr(op, "selected_path_ids", []) or [])
+            sel_tag = f" · {sel_cnt}v" if sel_cnt > 0 else ""
+            item = QListWidgetItem(
+                f"{inc_mark}{vis_mark} [{op.face[0].upper()}] {op.name} · {t_lbl}{sel_tag} · {t_str} · [{st_tag}]"
+            )
             item.setData(Qt.ItemDataRole.UserRole, op.op_id)
-            item.setToolTip(f"{op.name} ({op.face.upper()}) · {t_lbl} · {op.spindle_rpm} RPM · {st_tag}")
+            reason = getattr(op, "blocked_reason", "") or ""
+            tip = f"{op.name} ({op.face.upper()}) · {t_lbl} · {op.spindle_rpm} RPM · {st_tag}"
+            if reason:
+                tip += f"\nReason: {reason}"
+            item.setToolTip(tip)
             self.list_ops.addItem(item)
         self.list_ops.blockSignals(False)
         if 0 <= cur_row < self.list_ops.count():
             self.list_ops.setCurrentRow(cur_row)
+
+    def _toggle_selected_included(self) -> None:
+        sess = self._get_session()
+        row = self.list_ops.currentRow()
+        if sess is None or self._setup is None or not (0 <= row < len(self._setup.operations)):
+            return
+        op = self._setup.operations[row]
+        op.enabled = not op.enabled
+        self.chk_op_on.setChecked(op.enabled)
+        sess.save_two_sided_setup(self._setup)
+        self._refresh_ops_list()
+        self.toolpaths_changed.emit()
+
+    def _toggle_selected_visible(self) -> None:
+        sess = self._get_session()
+        row = self.list_ops.currentRow()
+        if sess is None or self._setup is None or not (0 <= row < len(self._setup.operations)):
+            return
+        op = self._setup.operations[row]
+        op.visible = not bool(getattr(op, "visible", True))
+        self.chk_op_vis.setChecked(op.visible)
+        sess.save_two_sided_setup(self._setup)
+        self._refresh_ops_list()
+        self.toolpaths_changed.emit()
 
     # =========================================================================
     # OPERATION CREATION, EDITING, CALCULATION & SYNCHRONIZED INTERACTIVE PREVIEW
@@ -775,6 +869,13 @@ class ToolpathsStudioPanel(QWidget):
         if self._setup is not None and 0 <= row < len(self._setup.operations):
             self._load_op_into_editor(row)
             op = self._setup.operations[row]
+            win = self.window()
+            vv = getattr(win, "vector_view", None) if win is not None else None
+            if vv is not None:
+                sel_ids = list(getattr(op, "selected_path_ids", []) or [])
+                if sel_ids:
+                    vv._selected_path_ids = sel_ids
+                    vv.update()
             if op.op_id in self._sim_cache:
                 self.toolpath_sim_ready.emit(self._sim_cache[op.op_id])
 
@@ -787,8 +888,11 @@ class ToolpathsStudioPanel(QWidget):
             if b.isCheckable():
                 b.setChecked(k == op.op_kind)
         self.grp_op_settings.setTitle(f"Settings — {op.op_kind.replace('_', ' ').title()}")
-        self.lbl_op_geom.setText(f"Geometry: {OP_GEOMETRY_LABELS.get(op.op_kind, op.op_kind)}")
+        sel_ids = list(getattr(op, "selected_path_ids", []) or [])
+        sel_info = f" · Targets: {len(sel_ids)} vector(s)" if sel_ids else " · Targets: Auto by Role/Boundary"
+        self.lbl_op_geom.setText(f"Geometry: {OP_GEOMETRY_LABELS.get(op.op_kind, op.op_kind)}{sel_info}")
         self.chk_op_on.setChecked(op.enabled)
+        self.chk_op_vis.setChecked(bool(getattr(op, "visible", True)))
         self.txt_op_name.setText(op.name)
         idx_f = self.combo_op_face.findData(op.face)
         if idx_f >= 0:
@@ -894,6 +998,7 @@ class ToolpathsStudioPanel(QWidget):
                 return None
         op = self._setup.operations[self._editing_op_idx]
         op.enabled = self.chk_op_on.isChecked()
+        op.visible = self.chk_op_vis.isChecked()
         op.name = self.txt_op_name.text().strip() or op.name
         op.face = "back" if self.combo_op_face.currentData() == "back" else "front"
         op.tool_id = str(self.combo_op_tool.currentData() or op.tool_id)
@@ -946,7 +1051,12 @@ class ToolpathsStudioPanel(QWidget):
         op.array_cols = int(self.spin_arr_c.value())
         op.array_gap_x_mm = float(self.spin_arr_gap.value())
         op.array_gap_y_mm = float(self.spin_arr_gap.value())
-        op.status = "pending"
+        op.status = "needs_recalc"
+        op.calculated_rev = ""
+        op.blocked_reason = ""
+        from cnc_vector_studio.cam.pipeline_state import bump_revision
+        if getattr(sess, "doc", None) is not None:
+            bump_revision(sess.doc, "setup", invalidate_ops=False)
         sess.save_two_sided_setup(self._setup)
         self._refresh_ops_list()
         self.lbl_op_status.setText("Settings saved — click Calculate & Preview.")
@@ -1005,6 +1115,11 @@ class ToolpathsStudioPanel(QWidget):
             self.lbl_op_status.setText(f"Simulating material removal for '{op.name}'...")
             QApplication.processEvents()
 
+            from cnc_vector_studio.cam.pipeline_state import op_revision_signature
+            from cnc_vector_studio.cam.toolpath_preview_engine import parse_gcode_segments
+
+            segs_parsed = parse_gcode_segments(tap_path.read_text(encoding="utf-8"))
+            has_cut_moves = any(str(s.get("mode", "")).upper() in ("G1", "G2", "G3") for s in segs_parsed)
             sim = simulate_posted_gcode_volumetric(
                 [{"gcode_path": str(tap_path), "tool_id": tool.tool_id, "face": op.face}],
                 eval_res,
@@ -1015,10 +1130,21 @@ class ToolpathsStudioPanel(QWidget):
                 sim_step_mm=1.0,
             )
             cut_mm = sum(float(f.get("cut_distance_mm", 0.0)) for f in sim.parsed_files)
-            op.est_time_min = round(max(0.2, cut_mm / max(100.0, float(op.feed_rate_mm_min))), 1)
-            op.status = "sim_pass" if sim.passed else "sim_issues"
             op.last_gcode_path = str(tap_path)
             op.exported_tool_snapshot = snapshot_tool_for_export(tool, op)
+            if not has_cut_moves or cut_mm < 0.05:
+                op.est_time_min = 0.0
+                op.status = "blocked"
+                op.calculated_rev = ""
+                op.blocked_reason = (
+                    f"0 cut moves generated on {op.face.upper()} "
+                    f"(verify 3D relief depth or contours on {op.face.upper()})."
+                )
+            else:
+                op.est_time_min = round(max(0.1, cut_mm / max(100.0, float(op.feed_rate_mm_min))), 1)
+                op.status = "sim_pass" if sim.passed else "sim_issues"
+                op.calculated_rev = op_revision_signature(doc, op)
+                op.blocked_reason = ""
             sess.save_two_sided_setup(self._setup)
             self._refresh_ops_list()
 
@@ -1030,6 +1156,7 @@ class ToolpathsStudioPanel(QWidget):
                 "sim": sim,
                 "gcode_path": str(tap_path),
                 "status": op.status,
+                "blocked_reason": getattr(op, "blocked_reason", ""),
                 "est_time_min": op.est_time_min,
                 "max_gouge_mm": float(sim.max_gouge_mm),
                 "min_wood_mm": float(sim.min_remaining_wood_mm),
@@ -1415,7 +1542,10 @@ class ToolpathsStudioPanel(QWidget):
         holes_info = sess.list_model_contours_and_holes()
         n_holes = len(holes_info.get("holes", []))
         self._setup.operations = build_default_operations(
-            self._setup, has_back=(self._setup.job_type == "two_sided"), has_holes=(n_holes > 0)
+            self._setup,
+            has_back=(self._setup.job_type == "two_sided"),
+            has_holes=(n_holes > 0),
+            doc=sess.doc,
         )
         sess.save_two_sided_setup(self._setup)
         self._refresh_ops_list()
@@ -1522,13 +1652,43 @@ class ToolpathsStudioPanel(QWidget):
         if path:
             self.load_toolpath_template_file(path)
 
-    def recalculate_all_operations(self) -> int:
-        """Recalculate G-code & time estimates for all enabled operations in sequence."""
+    def run_quick_test_simulation(self) -> None:
+        """Recalculate active operations and open Simulate carved wood view using the unified pipeline."""
+        from cnc_vector_studio.cam.pipeline_state import analyze_project_cam_readiness
+
+        sess = self._get_session()
+        self.calculate_operations("included")
+        win = self.window()
+        if win is not None and hasattr(win, "workspace_redesign") and hasattr(win.workspace_redesign, "open_preview_toolpaths_workspace"):
+            win.workspace_redesign.open_preview_toolpaths_workspace()
+        if win is not None and hasattr(win, "toolpath_preview_panel"):
+            face = "front"
+            if sess is not None and getattr(sess, "doc", None) is not None:
+                info = analyze_project_cam_readiness(sess.doc)
+                if info.get("has_back_relief") and not info.get("has_front_relief"):
+                    face = "back"
+            tpp = win.toolpath_preview_panel
+            tpp.set_face(face)
+            tpp.preview_included()
+
+    def calculate_operations(self, mode: str = "all") -> int:
+        """
+        Calculate G-code, real cut-distance & time estimates for selected operations:
+        mode = 'selected' | 'visible' | 'included' | 'all'
+        """
+        from cnc_vector_studio.cam.pipeline_state import op_revision_signature
+        from cnc_vector_studio.cam.toolpath_preview_engine import parse_gcode_segments
+
         sess = self._get_session()
         if sess is None or sess.doc is None:
             return 0
         if self._setup is None:
             self._setup = sess.get_two_sided_setup()
+
+        mode_n = str(mode or "all").strip().lower()
+        if mode_n == "selected":
+            return 1 if (self.calculate_and_preview_active() is not None) else 0
+
         doc = sess.doc
         eval_res = (
             evaluate_relief_model(doc, resolution_override_mm=1.0, respect_level_visibility=False)
@@ -1541,9 +1701,14 @@ class ToolpathsStudioPanel(QWidget):
         img_p = getattr(getattr(sess, "image_info", None), "normalized_rgba_path", None) or getattr(
             getattr(sess, "image_info", None), "source_path", None
         )
+
         count = 0
+        blocked_count = 0
+        tmp_dir = Path(tempfile.mkdtemp(prefix="cvs_batch_calc_"))
         for op in self._setup.operations:
-            if not op.enabled:
+            if mode_n in ("included", "checked", "enabled") and not op.enabled:
+                continue
+            if mode_n == "visible" and not bool(getattr(op, "visible", True)):
                 continue
             tool = self._setup.get_tool(op.tool_id)
             g_lines = _generate_op_gcode_lines(
@@ -1551,14 +1716,47 @@ class ToolpathsStudioPanel(QWidget):
                 project_name=getattr(doc, "project_name", None) or "CNC_Project",
                 source_image_path=img_p,
             )
-            op.status = "calculated"
-            op.est_time_min = round(max(0.2, len(g_lines) / 280.0), 1)
-            count += 1
+            gcode_txt = "\n".join(g_lines) + "\n"
+            tap_path = tmp_dir / f"{op.op_id}.tap"
+            tap_path.write_text(gcode_txt, encoding="utf-8")
+            op.last_gcode_path = str(tap_path)
+            op.exported_tool_snapshot = snapshot_tool_for_export(tool, op)
+
+            segs = parse_gcode_segments(gcode_txt)
+            cut_dist = 0.0
+            has_cut = False
+            for s in segs:
+                if str(s.get("mode", "")).upper() in ("G1", "G2", "G3"):
+                    has_cut = True
+                    dx = float(s["x1"]) - float(s["x0"])
+                    dy = float(s["y1"]) - float(s["y0"])
+                    dz = float(s["z1"]) - float(s["z0"])
+                    cut_dist += (dx * dx + dy * dy + dz * dz) ** 0.5
+
+            if not has_cut or cut_dist < 0.05:
+                op.status = "blocked"
+                op.est_time_min = 0.0
+                op.calculated_rev = ""
+                op.blocked_reason = f"0 cut moves generated on {op.face.upper()}."
+                blocked_count += 1
+            else:
+                op.status = "calculated"
+                op.est_time_min = round(max(0.1, cut_dist / max(100.0, float(op.feed_rate_mm_min))), 1)
+                op.calculated_rev = op_revision_signature(doc, op)
+                op.blocked_reason = ""
+                count += 1
         sess.save_two_sided_setup(self._setup)
         self._refresh_ops_list()
-        self.lbl_pal_active.setText(f"Recalculated {count} enabled toolpath(s).")
+        msg = f"Calculated {count} toolpath(s)"
+        if blocked_count > 0:
+            msg += f" ({blocked_count} had 0 cut moves — see [NO CUT] tooltips)"
+        self.lbl_pal_active.setText(msg + ".")
         self.toolpaths_changed.emit()
         return count
+
+    def recalculate_all_operations(self) -> int:
+        """Recalculate G-code & time estimates for all included operations in sequence."""
+        return self.calculate_operations("included")
 
     def export_checked_single_file_to_path(self, out_tap_path: str | Path) -> Path | None:
         """Combine all enabled toolpaths into one sequential .tap G-code file."""

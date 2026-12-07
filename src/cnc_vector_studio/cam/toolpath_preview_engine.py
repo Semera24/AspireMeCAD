@@ -69,11 +69,14 @@ def parse_gcode_segments(
                 sx = stock_w_mm - gx
             else:
                 sy = stock_h_mm - gy
-            # Back face Z: height from bottom (spoilboard = 0, top = stock_th)
+            # Store the cut surface as depth measured upward from the original
+            # back face.  Posted back-side G-code is expressed in the flipped
+            # setup: with spoilboard zero, stock_th - G-code Z is the cut
+            # depth; with stock-top zero, -G-code Z is the cut depth.
             if z_zero_ref == "spoilboard":
-                sz = gz
-            else:
                 sz = stock_th_mm - gz
+            else:
+                sz = -gz
         else:
             if z_zero_ref == "stock_top":
                 sz = stock_th_mm + gz
@@ -119,19 +122,27 @@ class ToolpathPreviewSession:
         # 0 = unmachined wood; >0 = 1-based index into self.op_color_palette
         self.color_front: np.ndarray = np.zeros((2, 2), dtype=np.int16)
         self.color_back: np.ndarray = np.zeros((2, 2), dtype=np.int16)
+        self.gouge_map: np.ndarray = np.zeros((2, 2), dtype=np.float32)
+        self.target_cut_front: np.ndarray = np.zeros((2, 2), dtype=np.float32)
+        self.target_cut_back: np.ndarray = np.zeros((2, 2), dtype=np.float32)
+        self.target_gouge_limit_front: np.ndarray = np.zeros((2, 2), dtype=np.float32)
+        self.target_gouge_limit_back: np.ndarray = np.zeros((2, 2), dtype=np.float32)
+        self.wood_mask_stock: np.ndarray = np.ones((2, 2), dtype=bool)
         self.hidden_waste_mask: np.ndarray = np.zeros((2, 2), dtype=bool)
         self.wood_tex_rgb: np.ndarray = np.zeros((2, 2, 3), dtype=np.uint8)
 
         self.wood_style: str = "light_birch"
-        self.color_mode: str = "material"  # "material" | "global_fill" | "toolpath_color"
+        self.color_mode: str = "material"  # "material" | "global_fill" | "toolpath_color" | "comparison"
         self.global_fill_rgb: tuple[int, int, int] = (24, 24, 28)  # Deep matte black like Aspire sign
         self.per_op_colors: dict[str, tuple[int, int, int]] = {}
         self.op_color_palette: list[tuple[int, int, int]] = [(24, 24, 28)]
         self._op_id_to_cidx: dict[str, int] = {}
 
-        self._undo_stack: list[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, list[dict[str, Any]]]] = []
+        self._undo_stack: list[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, list[dict[str, Any]]]] = []
         self._eval_res: ReliefEvaluationResult | None = None
         self._doc_key: str = ""
+        self._source_rev_tag: str = ""
+        self._last_op_times_min: dict[str, float] = {}
 
         # Active progressive animation queue (list of pending operations to carve)
         self._queue: list[dict[str, Any]] = []
@@ -140,10 +151,14 @@ class ToolpathPreviewSession:
         self.current_tool_state: dict[str, Any] | None = None  # live tool tip for Draw Tool
 
     def ensure_initialized(self, doc: VectorDocument, setup: TwoSidedSetupSpec, force_reset: bool = False) -> None:
+        from cnc_vector_studio.cam.pipeline_state import composite_revision_tag, preview_cache_key
+
         sw = float(doc.stock_width_mm or doc.physical_width_mm or 400.0)
         sh = float(doc.stock_height_mm or doc.physical_height_mm or 400.0)
         sth = float(getattr(doc, "stock_thickness_mm", 25.0) or 25.0)
-        key = f"{sw:.1f}x{sh:.1f}x{sth:.1f}"
+        q_scale = float(getattr(self, "quality_scale", 1.0) or 1.0)
+        key = f"{preview_cache_key(doc, setup)}|q={q_scale:.2f}"
+        self._source_rev_tag = composite_revision_tag(doc)
         if not force_reset and key == self._doc_key and self.z_front.shape[0] > 4:
             return
         self._doc_key = key
@@ -152,7 +167,6 @@ class ToolpathPreviewSession:
         self.stock_th_mm = sth
         # Choose crisp resolution (~420–560 px on long edge) so carving & animation stay silky fast (<40ms/frame!)
         max_dim = max(sw, sh)
-        q_scale = float(getattr(self, "quality_scale", 1.0) or 1.0)
         target_px = max(240.0, 460.0 * q_scale)
         self.step_mm = max(0.35, round(max_dim / target_px, 2))
         self.nx = max(24, int(round(sw / self.step_mm)))
@@ -165,6 +179,13 @@ class ToolpathPreviewSession:
         self.z_back = np.zeros((self.ny, self.nx), dtype=np.float32)
         self.color_front = np.zeros((self.ny, self.nx), dtype=np.int16)
         self.color_back = np.zeros((self.ny, self.nx), dtype=np.int16)
+        self.gouge_map = np.zeros((self.ny, self.nx), dtype=np.float32)
+        if self.target_cut_front.shape != (self.ny, self.nx):
+            self.target_cut_front = np.zeros((self.ny, self.nx), dtype=np.float32)
+            self.target_cut_back = np.zeros((self.ny, self.nx), dtype=np.float32)
+            self.target_gouge_limit_front = np.zeros((self.ny, self.nx), dtype=np.float32)
+            self.target_gouge_limit_back = np.zeros((self.ny, self.nx), dtype=np.float32)
+            self.wood_mask_stock = np.ones((self.ny, self.nx), dtype=bool)
         self.hidden_waste_mask = np.zeros((self.ny, self.nx), dtype=bool)
         self._undo_stack.clear()
         self._queue.clear()
@@ -218,6 +239,7 @@ class ToolpathPreviewSession:
                 self.z_back.copy(),
                 self.color_front.copy(),
                 self.color_back.copy(),
+                self.gouge_map.copy(),
                 self.hidden_waste_mask.copy(),
                 paths_copy,
             )
@@ -234,14 +256,70 @@ class ToolpathPreviewSession:
         self._queue.clear()
         self._active_task = None
         self.current_tool_state = None
-        zf, zb, cf, cb, wm, paths = self._undo_stack.pop()
+        zf, zb, cf, cb, gm, wm, paths = self._undo_stack.pop()
         self.z_front = zf
         self.z_back = zb
         self.color_front = cf
         self.color_back = cb
+        self.gouge_map = gm
         self.hidden_waste_mask = wm
         self._drawn_paths = paths
         return True
+
+    def sync_target_relief(
+        self,
+        doc: VectorDocument,
+        setup: TwoSidedSetupSpec,
+        eval_res: ReliefEvaluationResult | None = None,
+    ) -> None:
+        """Populate `target_cut_front`, `target_cut_back`, and `wood_mask_stock` from `eval_res`."""
+        self.ensure_initialized(doc, setup)
+        if eval_res is not None:
+            self._eval_res = eval_res
+        elif self._eval_res is None and getattr(doc, "paths", None):
+            self._eval_res = evaluate_relief_model(doc, resolution_override_mm=1.0, respect_level_visibility=False)
+
+        ev = self._eval_res
+        if ev is None:
+            self.target_cut_front = np.zeros((self.ny, self.nx), dtype=np.float32)
+            self.target_cut_back = np.zeros((self.ny, self.nx), dtype=np.float32)
+            self.target_gouge_limit_front = np.zeros((self.ny, self.nx), dtype=np.float32)
+            self.target_gouge_limit_back = np.zeros((self.ny, self.nx), dtype=np.float32)
+            self.wood_mask_stock = np.ones((self.ny, self.nx), dtype=bool)
+            return
+
+        sth = float(self.stock_th_mm)
+        raw_cf = np.where(ev.wood_mask, np.maximum(0.0, sth - ev.z_front_mm), 0.0).astype(np.float32)
+        raw_cb = np.where(ev.wood_mask, np.maximum(0.0, ev.z_back_mm), 0.0).astype(np.float32)
+
+        pw = max(1.0, float(ev.part_width_mm))
+        ph = max(1.0, float(ev.part_height_mm))
+        ox = (self.stock_w_mm - pw) * 0.5
+        oy = (self.stock_h_mm - ph) * 0.5
+
+        sx_1d = np.arange(self.nx, dtype=np.float32) * float(self.step_mm)
+        sy_1d = np.arange(self.ny, dtype=np.float32) * float(self.step_mm)
+        ev_ox, ev_oy = getattr(ev, "origin_offset_xy_mm", (0.0, 0.0))
+        cad_x = (sx_1d - ox) + float(ev_ox)
+        cad_y = (sy_1d - oy) + float(ev_oy)
+        ev_step = max(1e-4, float(ev.step_mm))
+        ev_x0 = float(ev.x_cad_1d[0])
+        ev_y0 = float(ev.y_cad_1d[0])
+        map_x = np.broadcast_to((cad_x - ev_x0) / ev_step, (self.ny, self.nx)).astype(np.float32)
+        map_y = np.broadcast_to(((cad_y - ev_y0) / ev_step)[:, None], (self.ny, self.nx)).astype(np.float32)
+
+        self.target_cut_front = cv2.remap(raw_cf, map_x, map_y, cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=0.0)
+        self.target_cut_back = cv2.remap(raw_cb, map_x, map_y, cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=0.0)
+        # The interactive preview grid is intentionally coarser than the CAM
+        # evaluation grid.  Compare a carved cell against its 3x3 local target
+        # envelope so a steep edge shifted by one preview cell is not reported
+        # as a gouge.  Posted G-code verification remains the authoritative
+        # full-resolution safety check.
+        compare_kernel = np.ones((3, 3), dtype=np.uint8)
+        self.target_gouge_limit_front = cv2.dilate(self.target_cut_front, compare_kernel)
+        self.target_gouge_limit_back = cv2.dilate(self.target_cut_back, compare_kernel)
+        wm_rs = cv2.remap(ev.wood_mask.astype(np.float32), map_x, map_y, cv2.INTER_NEAREST, borderMode=cv2.BORDER_CONSTANT, borderValue=0.0)
+        self.wood_mask_stock = wm_rs > 0.5
 
     def enqueue_operations(
         self,
@@ -252,16 +330,14 @@ class ToolpathPreviewSession:
         eval_res: ReliefEvaluationResult | None = None,
     ) -> dict[str, Any]:
         """Generate G-code for `ops` and queue them for progressive or immediate carving."""
-        self.ensure_initialized(doc, setup)
-        if eval_res is not None:
-            self._eval_res = eval_res
-        elif self._eval_res is None:
-            self._eval_res = evaluate_relief_model(doc, resolution_override_mm=1.0, respect_level_visibility=False)
+        from cnc_vector_studio.cam.pipeline_state import is_relief_operation
 
+        self.sync_target_relief(doc, setup, eval_res=eval_res)
         self.push_undo_snapshot()
         self._queue.clear()
         self._active_task = None
         total_segs = 0
+        self._last_op_times_min = {}
         for op in ops:
             tool = setup.get_tool(op.tool_id)
             lines = _generate_op_gcode_lines(
@@ -289,6 +365,13 @@ class ToolpathPreviewSession:
             cidx = self._get_or_alloc_color_idx(op.op_id)
             path_rec = {"face": op.face, "segs": segs, "upto": 0}
             self._drawn_paths.append(path_rec)
+            cut_dist = sum(
+                math.hypot(s.x1 - s.x0, s.y1 - s.y0)
+                for s in segs
+                if not s.is_rapid
+            )
+            est_m = round(cut_dist / max(100.0, float(op.feed_rate_mm_min)), 1) if cut_dist > 0.05 else 0.0
+            self._last_op_times_min[op.op_id] = est_m
             self._queue.append(
                 {
                     "op": op,
@@ -299,7 +382,8 @@ class ToolpathPreviewSession:
                     "k_zoff": k_zoff,
                     "cidx": cidx,
                     "path_rec": path_rec,
-                    "est_min": float(op.est_time_min or 0.0),
+                    "est_min": est_m,
+                    "is_3d_relief": is_relief_operation(op),
                 }
             )
             total_segs += len(segs)
@@ -369,6 +453,7 @@ class ToolpathPreviewSession:
                 k_mask=task["k_mask"],
                 k_zoff=task["k_zoff"],
                 cidx=int(task["cidx"]),
+                is_3d_relief=bool(task.get("is_3d_relief", False)),
             )
 
         done = not self.has_pending_work()
@@ -394,6 +479,7 @@ class ToolpathPreviewSession:
         k_mask: np.ndarray,
         k_zoff: np.ndarray,
         cidx: int,
+        is_3d_relief: bool = False,
     ) -> None:
         dx = seg.x1 - seg.x0
         dy = seg.y1 - seg.y0
@@ -402,6 +488,8 @@ class ToolpathPreviewSession:
         kr = k_mask.shape[0] // 2
         z_arr = self.z_front if face == "front" else self.z_back
         c_arr = self.color_front if face == "front" else self.color_back
+        t_arr = self.target_gouge_limit_front if face == "front" else self.target_gouge_limit_back
+        has_target = (t_arr.shape == z_arr.shape) and (self.wood_mask_stock.shape == z_arr.shape)
         ny, nx = z_arr.shape
 
         for s in range(steps + 1):
@@ -432,6 +520,14 @@ class ToolpathPreviewSession:
                 if np.any(removed):
                     patch_z[removed] = cut_z[removed]
                     patch_c[removed] = cidx
+                    if is_3d_relief and has_target:
+                        patch_w = self.wood_mask_stock[y0:y1, x0:x1]
+                        patch_t = t_arr[y0:y1, x0:x1]
+                        cut_d = self.stock_th_mm - patch_z
+                        excess = np.where(removed & patch_w, np.maximum(0.0, cut_d - (patch_t + 0.35)), 0.0)
+                        if np.any(excess > 0.0):
+                            patch_g = self.gouge_map[y0:y1, x0:x1]
+                            patch_g[:] = np.maximum(patch_g, excess)
             else:
                 # Back face carves upward from Z=0 towards stock_th
                 cut_z = np.clip(pz - kz, 0.0, self.stock_th_mm)
@@ -439,6 +535,13 @@ class ToolpathPreviewSession:
                 if np.any(removed):
                     patch_z[removed] = cut_z[removed]
                     patch_c[removed] = cidx
+                    if is_3d_relief and has_target:
+                        patch_w = self.wood_mask_stock[y0:y1, x0:x1]
+                        patch_t = t_arr[y0:y1, x0:x1]
+                        excess = np.where(removed & patch_w, np.maximum(0.0, patch_z - (patch_t + 0.35)), 0.0)
+                        if np.any(excess > 0.0):
+                            patch_g = self.gouge_map[y0:y1, x0:x1]
+                            patch_g[:] = np.maximum(patch_g, excess)
 
     # =========================================================================
     # WASTE MATERIAL REMOVAL (Double-Click or Hide Outer Waste)
@@ -542,10 +645,17 @@ class ToolpathPreviewSession:
             img_rgb = np.full((h_o.shape[0], h_o.shape[1], 3), (24, 34, 48), dtype=np.uint8)
             show_paths = True
         else:
-            # Base color: unmachined wood vs. machined area color
+            # Base color: unmachined wood vs. machined area color (or Comparison mode)
             machined = c_o > 0
             rgb = wood_o.copy()
-            if self.color_mode == "material":
+            if self.color_mode == "comparison":
+                from cnc_vector_studio.cam.pipeline_state import compute_comparison_rgb
+
+                tgt_arr = self.target_cut_back if face == "back" else self.target_cut_front
+                tgt_o = _orient(tgt_arr) if tgt_arr.shape == h_map.shape else None
+                gm_o = _orient(self.gouge_map) if self.gouge_map.shape == h_map.shape else np.zeros_like(d_o)
+                rgb = compute_comparison_rgb(d_o, tgt_o, gm_o, wood_o, tol_mm=0.25).astype(np.float32)
+            elif self.color_mode == "material":
                 # Slightly richer/warmer inner wood tone where carved
                 rgb[machined] = rgb[machined] * np.array([0.86, 0.80, 0.72], dtype=np.float32)
             elif self.color_mode == "global_fill":
@@ -584,7 +694,7 @@ class ToolpathPreviewSession:
             v = 1.0 - (y_mm / max(1e-4, self.stock_h_mm))
             return int(round(u * (out_w - 1))), int(round(v * (out_h - 1)))
 
-        # Optional toolpath lines (Green = G1 Cut, Cyan = G0 Rapid)
+        # Optional toolpath lines (Green = G1 Cut, Orange = Plunge, Cyan = G0 Rapid)
         if show_paths:
             for rec in self._drawn_paths:
                 if rec["face"] != face:
@@ -597,6 +707,8 @@ class ToolpathPreviewSession:
                     p1 = _mm_to_px(seg.x1, seg.y1)
                     if seg.is_rapid:
                         cv2.line(canvas, p0, p1, (235, 210, 40), 1, cv2.LINE_AA)
+                    elif math.hypot(seg.x1 - seg.x0, seg.y1 - seg.y0) < 0.25 and abs(seg.z1 - seg.z0) > 0.15:
+                        cv2.line(canvas, p0, p1, (0, 140, 255), 1, cv2.LINE_AA)
                     else:
                         cv2.line(canvas, p0, p1, (40, 215, 70), 1, cv2.LINE_AA)
 
@@ -618,4 +730,123 @@ class ToolpathPreviewSession:
             cv2.rectangle(canvas, (cx - max(3, rad_px // 2), max(0, cy - shank_h)), (cx + max(3, rad_px // 2), cy), (51, 65, 85), 1)
 
         ok, buf = cv2.imencode(".png", canvas)
+        return buf.tobytes() if ok else b""
+
+    def get_statistics(self) -> dict[str, Any]:
+        """Compute live material removal, remaining wood, gouge, and estimated time stats."""
+        if self.z_front.shape != (self.ny, self.nx):
+            return {
+                "material_removed_pct": 0.0,
+                "min_remaining_wood_mm": float(self.stock_th_mm),
+                "max_gouge_mm": 0.0,
+                "front_cut_max_mm": 0.0,
+                "back_cut_max_mm": 0.0,
+                "est_total_time_min": 0.0,
+                "source_rev_tag": self._source_rev_tag,
+            }
+        sth = max(1e-4, float(self.stock_th_mm))
+        rem = self._remaining_wood()
+        solid_wood = self.wood_mask_stock if self.wood_mask_stock.shape == rem.shape else np.ones_like(rem, dtype=bool)
+        # Exclude the one-cell profile boundary from the web statistic.  A
+        # deliberate through-cut has zero remaining stock at its contour and
+        # must not be presented as a zero-thickness structural web.
+        if solid_wood.shape == rem.shape and min(rem.shape) >= 3:
+            web_mask = cv2.erode(solid_wood.astype(np.uint8), np.ones((3, 3), dtype=np.uint8)) > 0
+            if np.any(web_mask):
+                solid_wood = web_mask
+        if np.any(solid_wood):
+            min_rem = float(np.min(rem[solid_wood]))
+        else:
+            min_rem = float(np.min(rem))
+        removed_vol = np.maximum(0.0, sth - rem)
+        removed_pct = 100.0 * float(np.mean(removed_vol) / sth)
+        f_cut = float(np.max(np.maximum(0.0, sth - self.z_front)))
+        b_cut = float(np.max(np.maximum(0.0, self.z_back)))
+        max_gouge = float(np.max(self.gouge_map)) if self.gouge_map.shape == rem.shape else 0.0
+        est_total = sum(float(v) for v in self._last_op_times_min.values())
+        return {
+            "material_removed_pct": round(removed_pct, 1),
+            "min_remaining_wood_mm": round(min_rem, 2),
+            "max_gouge_mm": round(max_gouge, 2),
+            "front_cut_max_mm": round(f_cut, 2),
+            "back_cut_max_mm": round(b_cut, 2),
+            "est_total_time_min": round(est_total, 1),
+            "source_rev_tag": self._source_rev_tag,
+        }
+
+    def render_section_png(
+        self,
+        axis: str = "x",
+        pos_frac: float = 0.5,
+        width: int = 760,
+        height: int = 240,
+    ) -> bytes:
+        """
+        Render a crisp 2D cross-section thickness slice across X (`axis='x'`, constant Y)
+        or Y (`axis='y'`, constant X), showing Front & Back cut surfaces and target relief.
+        """
+        if self.z_front.shape != (self.ny, self.nx):
+            return b""
+        frac = max(0.0, min(1.0, float(pos_frac)))
+        if str(axis).lower().startswith("y"):
+            col = int(round(frac * (self.nx - 1)))
+            zf = self.z_front[:, col]
+            zb = self.z_back[:, col]
+            tf = self.target_cut_front[:, col] if self.target_cut_front.shape == self.z_front.shape else None
+            tb = self.target_cut_back[:, col] if self.target_cut_back.shape == self.z_front.shape else None
+            span_mm = float(self.stock_h_mm)
+            slice_label = f"Y-Slice at X = {frac * self.stock_w_mm:.1f} mm"
+        else:
+            row = int(round(frac * (self.ny - 1)))
+            zf = self.z_front[row, :]
+            zb = self.z_back[row, :]
+            tf = self.target_cut_front[row, :] if self.target_cut_front.shape == self.z_front.shape else None
+            tb = self.target_cut_back[row, :] if self.target_cut_back.shape == self.z_front.shape else None
+            span_mm = float(self.stock_w_mm)
+            slice_label = f"X-Slice at Y = {frac * self.stock_h_mm:.1f} mm"
+
+        sth = max(1.0, float(self.stock_th_mm))
+        img = np.full((height, width, 3), (248, 250, 252), dtype=np.uint8)
+        pad_l, pad_r, pad_t, pad_b = 52, 24, 36, 32
+        plot_w = max(40, width - pad_l - pad_r)
+        plot_h = max(40, height - pad_t - pad_b)
+
+        def _xy(idx_f: float, z_val: float) -> tuple[int, int]:
+            px = int(round(pad_l + idx_f * plot_w))
+            py = int(round(pad_t + (1.0 - np.clip(z_val / sth, 0.0, 1.0)) * plot_h))
+            return px, py
+
+        # Original stock outline
+        cv2.rectangle(img, (pad_l, pad_t), (pad_l + plot_w, pad_t + plot_h), (203, 213, 225), 1)
+        n = len(zf)
+        top_pts = [_xy(i / max(1, n - 1), float(zf[i])) for i in range(n)]
+        bot_pts = [_xy(i / max(1, n - 1), float(zb[i])) for i in range(n)]
+        # Clip intersecting openings so wood fill stops cleanly
+        poly_pts = np.array(top_pts + list(reversed(bot_pts)), dtype=np.int32)
+        cv2.fillPoly(img, [poly_pts], (180, 205, 222))
+        cv2.polylines(img, [np.array(top_pts, dtype=np.int32)], False, (15, 118, 110), 2, cv2.LINE_AA)
+        cv2.polylines(img, [np.array(bot_pts, dtype=np.int32)], False, (180, 83, 9), 2, cv2.LINE_AA)
+
+        # Target overlays
+        if tf is not None and float(np.max(tf)) > 0.05:
+            t_pts = [_xy(i / max(1, n - 1), sth - float(tf[i])) for i in range(n)]
+            cv2.polylines(img, [np.array(t_pts[::max(1, n // 240)], dtype=np.int32)], False, (37, 99, 235), 1, cv2.LINE_AA)
+        if tb is not None and float(np.max(tb)) > 0.05:
+            b_pts = [_xy(i / max(1, n - 1), float(tb[i])) for i in range(n)]
+            cv2.polylines(img, [np.array(b_pts[::max(1, n // 240)], dtype=np.int32)], False, (220, 38, 38), 1, cv2.LINE_AA)
+
+        rem = np.maximum(0.0, zf - zb)
+        pos_rem = rem[rem > 0.05]
+        min_web = float(np.min(pos_rem)) if pos_rem.size else 0.0
+        cv2.putText(
+            img,
+            f"{slice_label} | Span {span_mm:.0f}mm x {sth:.1f}mm | Min Solid Web: {min_web:.2f} mm",
+            (pad_l, 22),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.46,
+            (15, 23, 42),
+            1,
+            cv2.LINE_AA,
+        )
+        ok, buf = cv2.imencode(".png", img)
         return buf.tobytes() if ok else b""

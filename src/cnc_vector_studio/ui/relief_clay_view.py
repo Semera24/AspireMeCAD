@@ -27,11 +27,13 @@ class ReliefClayViewWidget(QWidget):
     orientation_preset_clicked = Signal(str)
     measure_clicked = Signal(float, float)
     toolpath_sim_double_clicked = Signal(float, float)
+    toolpath_sim_hovered = Signal(float, float)
     escape_pressed = Signal()
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.setMouseTracking(True)
         self._bg_hex: str = "#475569"
         self._active_face: str = "front"
         self._raw_pixmap: QPixmap | None = None
@@ -673,23 +675,30 @@ class ReliefClayViewWidget(QWidget):
             painter.setPen(QPen(QColor("#0f172a") if is_light_bg else QColor("#f8fafc")))
             painter.drawText(QRectF(12.0, 10.0, bw, 22.0), Qt.AlignmentFlag.AlignCenter, badge)
 
+    def _toolpath_sim_uv_at_pos(self, pos: QPointF) -> tuple[float, float] | None:
+        if self._layout_meta.get("mode") != "toolpath_sim" or not self._pixmap or self._pixmap.isNull():
+            return None
+        base_fit = min(
+            float(self.width() - 24) / max(1.0, float(self._pixmap.width())),
+            float(self.height() - 78) / max(1.0, float(self._pixmap.height())),
+        )
+        eff_scale = max(0.05, base_fit * float(self.zoom_factor))
+        cx = self.width() / 2.0 + float(self.pan_x)
+        cy = self.height() / 2.0 + 4.0 + float(self.pan_y)
+        px = (pos.x() - cx) / eff_scale + self._pixmap.width() / 2.0
+        py = (pos.y() - cy) / eff_scale + self._pixmap.height() / 2.0
+        u = px / max(1.0, float(self._pixmap.width()))
+        v = py / max(1.0, float(self._pixmap.height()))
+        if 0.0 <= u <= 1.0 and 0.0 <= v <= 1.0:
+            return u, v
+        return None
+
     def mouseDoubleClickEvent(self, event: QMouseEvent) -> None:  # noqa: N802
-        if self._layout_meta.get("mode") == "toolpath_sim" and self._pixmap and not self._pixmap.isNull():
-            base_fit = min(
-                float(self.width() - 24) / max(1.0, float(self._pixmap.width())),
-                float(self.height() - 78) / max(1.0, float(self._pixmap.height())),
-            )
-            eff_scale = max(0.05, base_fit * float(self.zoom_factor))
-            cx = self.width() / 2.0 + float(self.pan_x)
-            cy = self.height() / 2.0 + 4.0 + float(self.pan_y)
-            px = (event.position().x() - cx) / eff_scale + self._pixmap.width() / 2.0
-            py = (event.position().y() - cy) / eff_scale + self._pixmap.height() / 2.0
-            u = px / max(1.0, float(self._pixmap.width()))
-            v = py / max(1.0, float(self._pixmap.height()))
-            if 0.0 <= u <= 1.0 and 0.0 <= v <= 1.0:
-                self.toolpath_sim_double_clicked.emit(u, v)
-                event.accept()
-                return
+        uv = self._toolpath_sim_uv_at_pos(event.position())
+        if uv is not None:
+            self.toolpath_sim_double_clicked.emit(uv[0], uv[1])
+            event.accept()
+            return
         super().mouseDoubleClickEvent(event)
 
     def _hit_test_gizmo(self, pos: QPoint) -> str | None:
@@ -846,6 +855,9 @@ class ReliefClayViewWidget(QWidget):
 
     def mouseMoveEvent(self, event: QMouseEvent) -> None:  # noqa: N802
         if not self._is_dragging or not self._last_mouse_pos:
+            uv = self._toolpath_sim_uv_at_pos(event.position())
+            if uv is not None:
+                self.toolpath_sim_hovered.emit(uv[0], uv[1])
             return
         dx = event.pos().x() - self._last_mouse_pos.x()
         dy = event.pos().y() - self._last_mouse_pos.y()

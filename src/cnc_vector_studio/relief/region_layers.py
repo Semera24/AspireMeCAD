@@ -32,7 +32,9 @@ class ReliefRegionLayer:
     visible: bool = True
     locked: bool = False
     protect_adjacent: bool = True
+    action_mode: str = "raise_outward"   # "raise_outward" | "recess_inward" | "set_absolute" | "smooth" | "flatten" | "restore_original" | "protect" | "custom"
     polygon_uv: list[list[float]] = field(default_factory=list)          # [[u, v], ...]
+    add_polygons_uv: list[list[list[float]]] = field(default_factory=list)
     subtract_polygons_uv: list[list[list[float]]] = field(default_factory=list)
     feather_mm: float = 2.2
     raise_lower_mm: float = 0.0
@@ -51,6 +53,18 @@ class ReliefRegionLayer:
     @classmethod
     def from_dict(cls, d: dict[str, Any]) -> "ReliefRegionLayer":
         valid = {k: d[k] for k in cls.__dataclass_fields__ if k in d}
+        if "action_mode" not in valid:
+            # Infer clear action_mode for legacy projects without breaking existing behavior
+            if bool(valid.get("locked", False)) and abs(float(valid.get("raise_lower_mm", 0.0))) < 1e-4 and float(valid.get("flatten_blend", 0.0)) < 1e-4:
+                valid["action_mode"] = "protect"
+            elif float(valid.get("flatten_blend", 0.0)) > 0.01:
+                valid["action_mode"] = "set_absolute"
+            elif float(valid.get("raise_lower_mm", 0.0)) < -1e-4:
+                valid["action_mode"] = "recess_inward"
+            elif float(valid.get("smooth_strength", 0.0)) > 0.01 and abs(float(valid.get("raise_lower_mm", 0.0))) < 1e-4:
+                valid["action_mode"] = "smooth"
+            else:
+                valid["action_mode"] = "raise_outward"
         return cls(**valid)
 
 
@@ -66,18 +80,82 @@ def _rasterize_uv_poly(poly_uv: list[list[float]], h: int, w: int) -> np.ndarray
     return mask
 
 
+def _rasterize_region_mask(reg: ReliefRegionLayer, h: int, w: int, fg_bool: np.ndarray) -> np.ndarray:
+    m = _rasterize_uv_poly(reg.polygon_uv, h, w)
+    for add_poly in getattr(reg, "add_polygons_uv", []) or []:
+        am = _rasterize_uv_poly(add_poly, h, w)
+        m[am > 0] = 1
+    for sub_poly in reg.subtract_polygons_uv:
+        sm = _rasterize_uv_poly(sub_poly, h, w)
+        m[sm > 0] = 0
+    m[~fg_bool] = 0
+    return m
+
+
+def simplify_and_smooth_polygon_uv(
+    poly_uv: list[list[float]],
+    *,
+    smooth_passes: int = 1,
+    eps_uv: float = 0.0035,
+    max_points: int = 44,
+) -> list[list[float]]:
+    """Smooth and simplify a closed UV polygon while preserving sharp hairline/face/halo edges."""
+    if len(poly_uv) < 3:
+        return list(poly_uv)
+    pts = np.array([[float(p[0]), float(p[1])] for p in poly_uv], dtype=np.float32)
+
+    # Gentle edge-preserving Chaikin smoothing on non-sharp corners
+    for _ in range(max(0, int(smooth_passes))):
+        n = len(pts)
+        if n < 4:
+            break
+        nxt_pts = []
+        for i in range(n):
+            p0 = pts[(i - 1) % n]
+            p1 = pts[i]
+            p2 = pts[(i + 1) % n]
+            v1 = p1 - p0
+            v2 = p2 - p1
+            l1 = float(np.linalg.norm(v1)) + 1e-8
+            l2 = float(np.linalg.norm(v2)) + 1e-8
+            cos_ang = float(np.dot(v1, v2) / (l1 * l2))
+            # Preserve crisp corners (< ~110 deg); softly smooth shallow jitter
+            if cos_ang < -0.35:
+                nxt_pts.append(p1)
+            else:
+                nxt_pts.append(0.2 * p0 + 0.6 * p1 + 0.2 * p2)
+        pts = np.array(nxt_pts, dtype=np.float32)
+
+    # Douglas-Peucker simplification in pixel-equivalent scale (1000x1000)
+    scaled = (pts * 1000.0).reshape(-1, 1, 2).astype(np.float32)
+    eps = max(1.0, float(eps_uv) * 1000.0)
+    approx = cv2.approxPolyDP(scaled, eps, True)
+    for _ in range(5):
+        if len(approx) <= max_points:
+            break
+        eps *= 1.35
+        approx = cv2.approxPolyDP(scaled, eps, True)
+    if len(approx) < 3:
+        return [[round(float(p[0]), 4), round(float(p[1]), 4)] for p in pts]
+    return [
+        [round(float(np.clip(pt[0][0] / 1000.0, 0.0, 1.0)), 4), round(float(np.clip(pt[0][1] / 1000.0, 0.0, 1.0)), 4)]
+        for pt in approx
+    ]
+
+
 def magic_wand_polygon_from_rgb(
     orig_rgb: np.ndarray,
     u: float,
     v: float,
     *,
     fg_mask: np.ndarray | None = None,
-    tolerance: float = 28.0,
+    tolerance: float = 26.0,
+    smooth_boundary: bool = True,
 ) -> list[list[float]]:
-    """Carveco/SculptOK-style 1-click Magic-Wand color selection -> clean editable UV polygon.
+    """1-click Magic-Wand color selection -> clean editable UV polygon with dark-hair edge protection.
 
-    Uses perceptual CIE Lab distance + connected-component flood-fill from (u, v) so clicking once
-    on black hair, a green book, or a gold halo produces a crisp closed polygon mask.
+    Uses perceptual CIE Lab distance + luminance awareness + connected-component flood-fill from (u, v)
+    so clicking once on dark hair selects only the hair without bleeding into lighter face or gold halo.
     """
     h, w = orig_rgb.shape[:2]
     rgb = orig_rgb[:, :, :3].astype(np.uint8)
@@ -93,7 +171,13 @@ def magic_wand_polygon_from_rgb(
     seed_lab = np.median(lab[y0:y1, x0:x1].reshape(-1, 3), axis=0)
     dist = np.linalg.norm(lab - seed_lab[None, None, :], axis=2)
 
-    cand = (dist <= max(4.0, float(tolerance))).astype(np.uint8)
+    tol = max(4.0, float(tolerance))
+    # Dark-region guard (e.g. dark hair): prevent bleeding into brighter skin/gold halo pixels
+    if float(seed_lab[0]) < 85.0:
+        l_diff = np.maximum(0.0, lab[:, :, 0] - float(seed_lab[0]))
+        dist = dist + 0.55 * l_diff
+
+    cand = (dist <= tol).astype(np.uint8)
     if fg_mask is not None:
         cand[~fg_mask] = 0
     cand[cy, cx] = 1
@@ -104,10 +188,10 @@ def magic_wand_polygon_from_rgb(
     if seed_lbl <= 0:
         return []
     comp = (labels == seed_lbl).astype(np.uint8)
-    if int(comp.sum()) < 20:
+    if int(comp.sum()) < 16:
         return []
 
-    # Gentle morphological close to remove 1-px pinholes without losing detail
+    # Gentle morphological close to remove 1-px pinholes without losing hairline edge
     k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
     comp = cv2.morphologyEx(comp, cv2.MORPH_CLOSE, k)
     cnts, _ = cv2.findContours(comp, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
@@ -119,20 +203,23 @@ def magic_wand_polygon_from_rgb(
         return []
 
     # Adaptive simplification targeting a clean 14..42 vertex editable polygon
-    eps = max(1.5, peri * 0.008)
+    eps = max(1.2, peri * 0.007)
     approx = cv2.approxPolyDP(cnt, eps, True)
     for _ in range(4):
         if len(approx) <= 44:
             break
-        eps *= 1.45
+        eps *= 1.4
         approx = cv2.approxPolyDP(cnt, eps, True)
     if len(approx) < 3:
         return []
 
-    return [
+    poly_uv = [
         [round(float(pt[0][0]) / max(1.0, float(w - 1)), 4), round(float(pt[0][1]) / max(1.0, float(h - 1)), 4)]
         for pt in approx
     ]
+    if smooth_boundary and len(poly_uv) >= 5:
+        poly_uv = simplify_and_smooth_polygon_uv(poly_uv, smooth_passes=1, eps_uv=0.003, max_points=42)
+    return poly_uv
 
 
 def compute_foreground_mask_from_rgba(rgba_or_rgb: np.ndarray) -> np.ndarray:
@@ -412,27 +499,31 @@ def compose_region_relief_mm(
     z[~fg_bool] = 0.0
     if calm_dark_seams:
         z = calm_icon_dark_seams_mm(z, orig_rgb, fg_bool, px_mm, max_z_mm)
+    base_clean_z = z.copy()
 
-    # Pre-rasterize all region masks
+    # Pre-rasterize all region masks (outer + add_polygons_uv - subtract_polygons_uv)
     raw_masks: dict[str, np.ndarray] = {}
     for reg in regions:
-        m = _rasterize_uv_poly(reg.polygon_uv, h, w)
-        for sub_poly in reg.subtract_polygons_uv:
-            sm = _rasterize_uv_poly(sub_poly, h, w)
-            m[sm > 0] = 0
-        m[~fg_bool] = 0
-        raw_masks[reg.region_id] = m
+        raw_masks[reg.region_id] = _rasterize_region_mask(reg, h, w, fg_bool)
 
-    # Build locked-protection union so locked regions are never accidentally dented by other regions
+    # Build locked-protection union so locked or "protect" regions are never dented by other regions
     locked_mask = np.zeros((h, w), dtype=bool)
     for reg in regions:
-        if reg.visible and reg.locked:
+        if reg.visible and (reg.locked or getattr(reg, "action_mode", "") == "protect"):
             locked_mask |= (raw_masks[reg.region_id] > 0)
+
+    # Track any limit-clipping events for explicit user reporting
+    clipped_ceiling_pixels = 0
+    clipped_floor_pixels = 0
+    limit_warnings: list[str] = []
 
     # Apply each visible region in order
     yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
     for reg in regions:
         if not reg.visible:
+            continue
+        amode = str(getattr(reg, "action_mode", "raise_outward") or "raise_outward")
+        if amode == "protect":
             continue
         m = raw_masks[reg.region_id].copy()
         if reg.protect_adjacent and not reg.locked and np.any(locked_mask):
@@ -451,71 +542,160 @@ def compose_region_relief_mm(
 
         target_z = z.copy()
 
-        # 1. Local smoothing (only inside region)
-        if reg.smooth_strength > 0.01:
-            sk = max(5, int(round(3.0 + reg.smooth_strength * 24.0)) | 1)
+        if amode == "restore_original":
+            target_z = base_clean_z.copy()
+        elif amode == "raise_outward":
+            # Strictly raises outward relative to current surface; preserves organic curvature instead of flattening!
+            amt = max(0.0, float(reg.raise_lower_mm))
+            if reg.smooth_strength > 0.01:
+                sk = max(5, int(round(3.0 + reg.smooth_strength * 20.0)) | 1)
+                z_sm = cv2.GaussianBlur(target_z, (sk, sk), 0)
+                target_z = np.maximum(target_z, target_z * (1.0 - reg.smooth_strength) + z_sm * reg.smooth_strength)
+            if amt > 1e-4:
+                target_z = target_z + amt
+            if abs(reg.dome_height_mm) > 1e-4:
+                dist = cv2.distanceTransform(m, cv2.DIST_L2, 5).astype(np.float32)
+                dmax = float(dist.max())
+                if dmax > 1e-4:
+                    dome = np.clip(dist / dmax, 0.0, 1.0) ** max(0.2, float(reg.dome_power))
+                    dk = max(5, int(round(dmax * 0.45)) | 1)
+                    dome = cv2.GaussianBlur(dome, (min(61, dk), min(61, dk)), 0)
+                    if float(dome.max()) > 1e-4:
+                        dome = dome / float(dome.max())
+                    target_z = target_z + dome * max(0.0, float(reg.dome_height_mm))
+            # Guarantee raise_outward never silently lowers any pixel inside the mask
+            target_z = np.maximum(z, target_z)
+        elif amode == "recess_inward":
+            # Strictly recesses inward relative to current surface; never silently raises!
+            amt = abs(float(reg.raise_lower_mm))
+            if reg.smooth_strength > 0.01:
+                sk = max(5, int(round(3.0 + reg.smooth_strength * 20.0)) | 1)
+                z_sm = cv2.GaussianBlur(target_z, (sk, sk), 0)
+                target_z = target_z * (1.0 - reg.smooth_strength) + z_sm * reg.smooth_strength
+            if amt > 1e-4:
+                target_z = target_z - amt
+            if abs(reg.dome_height_mm) > 1e-4:
+                dist = cv2.distanceTransform(m, cv2.DIST_L2, 5).astype(np.float32)
+                dmax = float(dist.max())
+                if dmax > 1e-4:
+                    dome = np.clip(dist / dmax, 0.0, 1.0) ** max(0.2, float(reg.dome_power))
+                    dk = max(5, int(round(dmax * 0.45)) | 1)
+                    dome = cv2.GaussianBlur(dome, (min(61, dk), min(61, dk)), 0)
+                    if float(dome.max()) > 1e-4:
+                        dome = dome / float(dome.max())
+                    target_z = target_z - dome * abs(float(reg.dome_height_mm))
+            # Guarantee recess_inward never silently raises any pixel inside the mask
+            target_z = np.minimum(z, target_z)
+        elif amode == "smooth":
+            st = float(np.clip(reg.smooth_strength if reg.smooth_strength > 0.01 else 0.5, 0.0, 1.0))
+            sk = max(5, int(round(3.0 + st * 26.0)) | 1)
             z_sm = cv2.GaussianBlur(target_z, (sk, sk), 0)
-            target_z = target_z * (1.0 - reg.smooth_strength) + z_sm * reg.smooth_strength
+            target_z = target_z * (1.0 - st) + z_sm * st
+        elif amode == "flatten":
+            fb = float(np.clip(reg.flatten_blend if reg.flatten_blend > 0.01 else 0.85, 0.0, 1.0))
+            lvl = float(reg.flatten_target_mm) if float(reg.flatten_target_mm) > 1e-4 else float(np.mean(z[m > 0]))
+            lvl = float(np.clip(lvl, 0.0, float(max_z_mm)))
+            target_z = target_z * (1.0 - fb) + lvl * fb
+        elif amode == "set_absolute":
+            fb = float(np.clip(reg.flatten_blend if reg.flatten_blend > 0.01 else 1.0, 0.0, 1.0))
+            abs_z = float(np.clip(reg.flatten_target_mm, 0.0, float(max_z_mm)))
+            target_z = target_z * (1.0 - fb) + abs_z * fb
+            if abs(reg.dome_height_mm) > 1e-4:
+                dist = cv2.distanceTransform(m, cv2.DIST_L2, 5).astype(np.float32)
+                dmax = float(dist.max())
+                if dmax > 1e-4:
+                    dome = np.clip(dist / dmax, 0.0, 1.0) ** max(0.2, float(reg.dome_power))
+                    dk = max(5, int(round(dmax * 0.45)) | 1)
+                    dome = cv2.GaussianBlur(dome, (min(61, dk), min(61, dk)), 0)
+                    if float(dome.max()) > 1e-4:
+                        dome = dome / float(dome.max())
+                    target_z = target_z + dome * float(reg.dome_height_mm)
+        else:
+            # Legacy / "custom" mode: full parameter combination
+            if reg.smooth_strength > 0.01:
+                sk = max(5, int(round(3.0 + reg.smooth_strength * 24.0)) | 1)
+                z_sm = cv2.GaussianBlur(target_z, (sk, sk), 0)
+                target_z = target_z * (1.0 - reg.smooth_strength) + z_sm * reg.smooth_strength
+            if reg.flatten_blend > 0.001:
+                fb = float(np.clip(reg.flatten_blend, 0.0, 1.0))
+                target_z = target_z * (1.0 - fb) + float(reg.flatten_target_mm) * fb
+            if abs(reg.dome_height_mm) > 1e-4:
+                dist = cv2.distanceTransform(m, cv2.DIST_L2, 5).astype(np.float32)
+                dmax = float(dist.max())
+                if dmax > 1e-4:
+                    dome = np.clip(dist / dmax, 0.0, 1.0) ** max(0.2, float(reg.dome_power))
+                    dk = max(5, int(round(dmax * 0.45)) | 1)
+                    dome = cv2.GaussianBlur(dome, (min(61, dk), min(61, dk)), 0)
+                    if float(dome.max()) > 1e-4:
+                        dome = dome / float(dome.max())
+                    target_z = target_z + dome * float(reg.dome_height_mm)
+            if abs(reg.raise_lower_mm) > 1e-4:
+                target_z = target_z + float(reg.raise_lower_mm)
 
-        # 2. Flatten / Level to chosen height (ignores dark source pixels like black hair!)
-        if reg.flatten_blend > 0.001:
-            fb = float(np.clip(reg.flatten_blend, 0.0, 1.0))
-            target_z = target_z * (1.0 - fb) + float(reg.flatten_target_mm) * fb
-
-        # 3. Rounded organic 3D dome / mass inside region
-        if abs(reg.dome_height_mm) > 1e-4:
-            dist = cv2.distanceTransform(m, cv2.DIST_L2, 5).astype(np.float32)
-            dmax = float(dist.max())
-            if dmax > 1e-4:
-                dome = np.clip(dist / dmax, 0.0, 1.0) ** max(0.2, float(reg.dome_power))
-                dk = max(5, int(round(dmax * 0.45)) | 1)
-                dome = cv2.GaussianBlur(dome, (min(61, dk), min(61, dk)), 0)
-                if float(dome.max()) > 1e-4:
-                    dome = dome / float(dome.max())
-                target_z = target_z + dome * float(reg.dome_height_mm)
-
-        # 4. Raise / Lower offset in mm
-        if abs(reg.raise_lower_mm) > 1e-4:
-            target_z = target_z + float(reg.raise_lower_mm)
-
-        # 5. Optional shallow combed hair strands (mm) — strictly gentle ripples, never trenches!
-        if abs(reg.hair_strands_mm) > 1e-4:
+        # Optional shallow combed hair strands (mm) — strictly gentle ripples, never trenches!
+        if abs(reg.hair_strands_mm) > 1e-4 and amode not in ("restore_original", "protect"):
             ang = np.deg2rad(float(reg.hair_angle_deg))
             u_rot = (xx * np.cos(ang) + yy * np.sin(ang)) * px_mm
             v_rot = (-xx * np.sin(ang) + yy * np.cos(ang)) * px_mm
-            # Gentle ~3.2 mm pitch wavy strands
             strand = np.sin(u_rot * (2.0 * np.pi / 3.2) + 0.8 * np.sin(v_rot * 0.25))
-            # Attenuate strands near the boundary so hairline stays silky smooth
             dist = cv2.distanceTransform(m, cv2.DIST_L2, 5).astype(np.float32)
             edge_fade = np.clip(dist / max(2.0, feather_px * 1.4), 0.0, 1.0)
             target_z = target_z + strand * float(reg.hair_strands_mm) * 0.5 * edge_fade
 
-        # Blend non-destructively using soft boundary weight & Aspire-style Combine Mode
+        # Blend non-destructively using soft boundary weight & Combine Mode
         cmode = str(getattr(reg, "combine_mode", "blend") or "blend")
-        if cmode == "merge_high":
+        if cmode == "merge_high" and amode not in ("recess_inward", "restore_original"):
             merged = np.maximum(z, target_z)
-            z = z * (1.0 - w_soft) + merged * w_soft
-        elif cmode == "add":
+            z_next = z * (1.0 - w_soft) + merged * w_soft
+        elif cmode == "add" and amode not in ("restore_original",):
             delta = target_z - z
-            z = z + delta * w_soft
+            z_next = z + delta * w_soft
         else:
-            z = z * (1.0 - w_soft) + target_z * w_soft
-        z = np.clip(z, 0.0, float(max_z_mm))
+            z_next = z * (1.0 - w_soft) + target_z * w_soft
+
+        ceil_hits = int(np.count_nonzero((m > 0) & (z_next > float(max_z_mm) + 1e-3)))
+        floor_hits = int(np.count_nonzero((m > 0) & (z_next < -1e-3)))
+        if ceil_hits > 0:
+            clipped_ceiling_pixels += ceil_hits
+            limit_warnings.append(
+                f"'{reg.name}' hit the {max_z_mm:.2f} mm relief height ceiling ({ceil_hits} px clamped — reduce raise amount to keep roundness)."
+            )
+        if floor_hits > 0:
+            clipped_floor_pixels += floor_hits
+            limit_warnings.append(
+                f"'{reg.name}' hit the 0.00 mm relief floor ({floor_hits} px clamped — reduce recess depth)."
+            )
+
+        z = np.clip(z_next, 0.0, float(max_z_mm))
         z[~fg_bool] = 0.0
 
-    # Apply non-destructive local brush sculpt delta on top (strictly inside fg_bool)
+    # Apply non-destructive local brush sculpt delta on top (strictly inside fg_bool; zeroed inside restore_original masks)
     if sculpt_delta_mm is not None and sculpt_delta_mm.shape == z.shape:
-        z = np.clip(z + sculpt_delta_mm.astype(np.float32), 0.0, float(max_z_mm))
+        eff_delta = sculpt_delta_mm.astype(np.float32).copy()
+        for reg in regions:
+            if reg.visible and getattr(reg, "action_mode", "") == "restore_original":
+                rm_m = raw_masks.get(reg.region_id)
+                if rm_m is not None:
+                    eff_delta[rm_m > 0] = 0.0
+        z = np.clip(z + eff_delta, 0.0, float(max_z_mm))
 
-    # Strict level zero outside field + subtle 1-px silhouette anti-cliff polish
+    # Strict level zero outside field
     z[~fg_bool] = 0.0
     audit = audit_relief_surface_mm(z, fg_bool, px_mm, max_z_mm)
+    if limit_warnings:
+        audit["limit_warnings"] = list(limit_warnings)
+    else:
+        audit["limit_warnings"] = []
     return {
         "z_mm": z.astype(np.float32),
+        "base_clean_z_mm": base_clean_z.astype(np.float32),
         "fg_mask": fg_bool,
         "region_masks": raw_masks,
         "locked_mask": locked_mask,
         "px_mm": px_mm,
+        "clipped_ceiling_pixels": clipped_ceiling_pixels,
+        "clipped_floor_pixels": clipped_floor_pixels,
+        "limit_warnings": limit_warnings,
         "audit": audit,
     }
 
@@ -993,3 +1173,279 @@ def export_component_handoff_bundle(
         "ball_nose": {k: v for k, v in carv.items() if not isinstance(v, np.ndarray)},
         "export_parity": exp,
     }
+
+
+def compute_region_z_telemetry(
+    z_before_mm: np.ndarray,
+    z_after_mm: np.ndarray,
+    fg_mask: np.ndarray,
+    region_mask: np.ndarray | None,
+    *,
+    max_z_mm: float,
+    stock_thickness_mm: float = 25.0,
+) -> dict[str, Any]:
+    """Compute exact physical Z telemetry for the whole relief and the selected region."""
+    fg = fg_mask.astype(bool)
+    rel_min = float(z_after_mm[fg].min()) if np.any(fg) else 0.0
+    rel_max = float(z_after_mm[fg].max()) if np.any(fg) else 0.0
+    stock_t = max(float(max_z_mm), float(stock_thickness_mm))
+    # Carving depth below top of stock = (max_z_mm - z); remaining wood = stock_thickness - carve_depth
+    min_rem_wood = stock_t - (float(max_z_mm) - rel_min)
+
+    out: dict[str, Any] = {
+        "relief_min_mm": round(rel_min, 3),
+        "relief_max_mm": round(rel_max, 3),
+        "max_z_limit_mm": round(float(max_z_mm), 3),
+        "stock_thickness_mm": round(stock_t, 2),
+        "min_remaining_wood_mm": round(min_rem_wood, 2),
+        "has_region": False,
+    }
+    if region_mask is not None and np.any(region_mask > 0):
+        rm = (region_mask > 0) & fg
+        if np.any(rm):
+            zb = z_before_mm[rm].astype(np.float32)
+            za = z_after_mm[rm].astype(np.float32)
+            dz = za - zb
+            b_mean, b_min, b_max = float(zb.mean()), float(zb.min()), float(zb.max())
+            a_mean, a_min, a_max = float(za.mean()), float(za.min()), float(za.max())
+            d_mean, d_min, d_max = float(dz.mean()), float(dz.min()), float(dz.max())
+            n_up = int(np.count_nonzero(dz > 0.015))
+            n_dn = int(np.count_nonzero(dz < -0.015))
+            n_tot = max(1, int(dz.size))
+            if n_up > 0 and n_dn == 0:
+                direction = f"Raises outward (+{d_mean:.2f} mm avg, max +{d_max:.2f} mm)"
+            elif n_dn > 0 and n_up == 0:
+                direction = f"Recesses inward ({d_mean:.2f} mm avg, min {d_min:.2f} mm)"
+            elif n_up > 0 and n_dn > 0:
+                if d_mean > 0.015:
+                    direction = f"Mixed — mostly raises (+{d_mean:.2f} mm avg; lowers {100.0 * n_dn / n_tot:.0f}% of spots)"
+                elif d_mean < -0.015:
+                    direction = f"Mixed — mostly lowers ({d_mean:.2f} mm avg; raises {100.0 * n_up / n_tot:.0f}% of spots)"
+                else:
+                    direction = f"Mixed — levels surface ({d_min:+.2f}..{d_max:+.2f} mm)"
+            else:
+                direction = "No height change (0.00 mm)"
+            reg_rem_min = stock_t - (float(max_z_mm) - a_min)
+            out.update({
+                "has_region": True,
+                "before_mean_mm": round(b_mean, 3),
+                "before_min_mm": round(b_min, 3),
+                "before_max_mm": round(b_max, 3),
+                "after_mean_mm": round(a_mean, 3),
+                "after_min_mm": round(a_min, 3),
+                "after_max_mm": round(a_max, 3),
+                "delta_mean_mm": round(d_mean, 3),
+                "delta_min_mm": round(d_min, 3),
+                "delta_max_mm": round(d_max, 3),
+                "direction_label": direction,
+                "region_min_remaining_wood_mm": round(reg_rem_min, 2),
+                "region_pixels": int(dz.size),
+            })
+    return out
+
+
+def render_before_after_clay_rgb(
+    z_before_mm: np.ndarray,
+    z_after_mm: np.ndarray,
+    fg_mask: np.ndarray,
+    *,
+    width_mm: float,
+    light_mode: str = "left",
+    viewer_z_exaggeration: float = 1.0,
+    crop_uv: tuple[float, float, float, float] | None = None,
+) -> np.ndarray:
+    """Render a clean, unobstructed side-by-side BEFORE | AFTER clay comparison (RGB uint8).
+
+    Never draws mask fill, nodes, handles, or source color over the clay.
+    """
+    rgb_b = render_interactive_relief_rgb(
+        z_before_mm,
+        fg_mask,
+        width_mm=width_mm,
+        light_mode=light_mode,
+        viewer_z_exaggeration=viewer_z_exaggeration,
+    )
+    rgb_a = render_interactive_relief_rgb(
+        z_after_mm,
+        fg_mask,
+        width_mm=width_mm,
+        light_mode=light_mode,
+        viewer_z_exaggeration=viewer_z_exaggeration,
+    )
+    h, w = rgb_b.shape[:2]
+    if crop_uv is not None:
+        u0, v0, u1, v1 = crop_uv
+        x0, y0 = max(0, int(round(u0 * w))), max(0, int(round(v0 * h)))
+        x1, y1 = min(w, int(round(u1 * w))), min(h, int(round(v1 * h)))
+        if (x1 - x0) >= 24 and (y1 - y0) >= 24:
+            rgb_b = rgb_b[y0:y1, x0:x1]
+            rgb_a = rgb_a[y0:y1, x0:x1]
+
+    # Add crisp header bars + 4-px divider
+    ph, pw = rgb_b.shape[:2]
+    hdr_h = max(24, int(round(ph * 0.055)))
+
+    def _with_hdr(img_rgb: np.ndarray, title: str, accent_rgb: tuple[int, int, int]) -> np.ndarray:
+        hdr = np.full((hdr_h, img_rgb.shape[1], 3), (15, 23, 42), dtype=np.uint8)
+        cv2.rectangle(hdr, (0, hdr_h - 3), (img_rgb.shape[1], hdr_h), accent_rgb, -1)
+        fscale = max(0.45, min(0.85, img_rgb.shape[1] / 520.0))
+        cv2.putText(
+            hdr,
+            title,
+            (10, int(hdr_h * 0.68)),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            fscale,
+            (248, 250, 252),
+            1,
+            cv2.LINE_AA,
+        )
+        return np.vstack([hdr, img_rgb])
+
+    left_p = _with_hdr(rgb_b, "BEFORE (Clean Clay)", (148, 163, 184))
+    right_p = _with_hdr(rgb_a, "AFTER (Clean Clay)", (56, 189, 248))
+    div = np.full((left_p.shape[0], 4, 3), (56, 189, 248), dtype=np.uint8)
+    return np.hstack([left_p, div, right_p])
+
+
+def render_orbit_3d_clay_rgb(
+    z_mm: np.ndarray,
+    fg_mask: np.ndarray,
+    *,
+    width_mm: float,
+    height_mm: float,
+    max_z_mm: float,
+    yaw_deg: float = -30.0,
+    pitch_deg: float = 38.0,
+    light_mode: str = "left",
+    viewer_z_exaggeration: float = 1.0,
+    out_w: int = 720,
+    out_h: int = 580,
+    stock_thickness_mm: float = 0.0,
+) -> np.ndarray:
+    """Fast vectorized 3D orbitable raking-light clay renderer (supports oblique, side profile, and solid board thickness)."""
+    h_in, w_in = z_mm.shape[:2]
+    # Downsample to a crisp ~280px grid for real-time interactive orbit (< 35 ms)
+    max_grid = 280
+    sc = min(1.0, float(max_grid) / max(1.0, float(max(h_in, w_in))))
+    gw = max(32, int(round(w_in * sc)))
+    gh = max(32, int(round(h_in * sc)))
+
+    z_ds = cv2.resize(z_mm.astype(np.float32), (gw, gh), interpolation=cv2.INTER_AREA)
+    fg_ds = cv2.resize(fg_mask.astype(np.uint8), (gw, gh), interpolation=cv2.INTER_NEAREST) > 0
+    z_ds[~fg_ds] = 0.0
+
+    # Shaded clay color on the top carved surface
+    shaded = render_interactive_relief_rgb(
+        z_ds,
+        fg_ds,
+        width_mm=width_mm,
+        light_mode=light_mode,
+        viewer_z_exaggeration=viewer_z_exaggeration,
+    )
+
+    # Physical 3D coordinates centered at (0, 0, 0)
+    xs = np.linspace(-width_mm * 0.5, width_mm * 0.5, gw, dtype=np.float32)
+    ys = np.linspace(height_mm * 0.5, -height_mm * 0.5, gh, dtype=np.float32)
+    X, Y = np.meshgrid(xs, ys)
+    Z_top = z_ds * float(viewer_z_exaggeration)
+
+    valid = fg_ds
+    if not np.any(valid):
+        return np.full((out_h, out_w, 3), (38, 44, 54), dtype=np.uint8)
+
+    pts_x = [X[valid]]
+    pts_y = [Y[valid]]
+    pts_z = [Z_top[valid]]
+    pts_c = [shaded[valid]]
+
+    # Extrude solid, smooth wood slab thickness underneath outer silhouette + all 22 through-holes when stock_thickness_mm > 0
+    slab_mm = max(0.0, float(stock_thickness_mm))
+    if slab_mm >= 1.0:
+        eroded = cv2.erode(fg_ds.astype(np.uint8), np.ones((3, 3), np.uint8), iterations=1) > 0
+        edge_m = fg_ds & (~eroded)
+        ex = X[edge_m]
+        ey = Y[edge_m]
+        ez_top = Z_top[edge_m]
+        # Compute smooth outward edge normal so curved wood side walls shade like solid timber!
+        fg_f = cv2.GaussianBlur(fg_ds.astype(np.float32), (5, 5), 1.0)
+        gy_e, gx_e = np.gradient(fg_f)
+        enx = -gx_e[edge_m]
+        eny = -gy_e[edge_m]
+        enlen = np.sqrt(enx * enx + eny * eny) + 1e-6
+        enx /= enlen
+        eny /= enlen
+        edge_light = np.clip(0.62 + 0.28 * (-0.75 * enx - 0.35 * eny), 0.38, 0.92)
+
+        n_layers = 48
+        slab_vis = slab_mm * max(1.0, float(viewer_z_exaggeration) * 0.55)
+        for li in range(1, n_layers + 1):
+            frac = float(li) / float(n_layers)
+            shade_f = edge_light * (0.88 - 0.22 * frac)
+            col_edge = np.clip(
+                np.array([196.0, 152.0, 108.0], dtype=np.float32)[None, :] * shade_f[:, None],
+                25,
+                255,
+            ).astype(np.uint8)
+            pts_x.append(ex)
+            pts_y.append(ey)
+            pts_z.append(ez_top - frac * slab_vis)
+            pts_c.append(col_edge)
+
+    all_x = np.concatenate(pts_x)
+    all_y = np.concatenate(pts_y)
+    all_z = np.concatenate(pts_z)
+    all_c = np.concatenate(pts_c, axis=0)
+
+    # Rotate by yaw (around Z) then pitch (tilt toward viewer around X)
+    yaw = np.deg2rad(float(yaw_deg))
+    pitch = np.deg2rad(float(np.clip(pitch_deg, 5.0, 88.0)))
+
+    x1 = all_x * np.cos(yaw) - all_y * np.sin(yaw)
+    y1 = all_x * np.sin(yaw) + all_y * np.cos(yaw)
+    z1 = all_z
+
+    # Camera looks down at angle `pitch` from horizontal (90 deg = top-down, 10 deg = near side view)
+    vx = x1
+    vy = -(y1 * np.sin(pitch) + z1 * np.cos(pitch))
+    vd = y1 * np.cos(pitch) - z1 * np.sin(pitch)
+
+    min_x, max_x = float(vx.min()), float(vx.max())
+    min_y, max_y = float(vy.min()), float(vy.max())
+    span_x = max(1e-3, max_x - min_x)
+    span_y = max(1e-3, max_y - min_y)
+    pad = 44.0
+    fit = min((out_w - 2.0 * pad) / span_x, (out_h - 2.0 * pad) / span_y)
+
+    px = np.round((vx - (min_x + max_x) * 0.5) * fit + out_w * 0.5).astype(np.int32)
+    py = np.round((vy - (min_y + max_y) * 0.5) * fit + out_h * 0.5).astype(np.int32)
+
+    # Sort back-to-front by depth so foreground ridges & top surface occlude side walls cleanly
+    order = np.argsort(vd)
+    px = px[order]
+    py = py[order]
+    vc = all_c[order]
+
+    canvas = np.full((out_h, out_w, 3), (34, 41, 52), dtype=np.uint8)
+    step_px = max(1, int(np.ceil(fit * (width_mm / max(1.0, float(gw))) * 0.72)))
+    rad = min(3, step_px)
+    for dy in range(-rad, rad + 1):
+        for dx in range(-rad, rad + 1):
+            qx = px + dx
+            qy = py + dy
+            ok = (qx >= 0) & (qx < out_w) & (qy >= 0) & (qy < out_h)
+            canvas[qy[ok], qx[ok]] = vc[ok]
+
+    # Subtle HUD overlay showing orbit angles, board thickness & physical Z range
+    cv2.rectangle(canvas, (0, 0), (out_w, 28), (15, 23, 42), -1)
+    slab_txt = f"Board: {slab_mm:.1f} mm | " if slab_mm >= 1.0 else ""
+    cv2.putText(
+        canvas,
+        f"3D ORBIT CLAY | Yaw {yaw_deg:+.0f} deg, Pitch {pitch_deg:.0f} deg | {slab_txt}Relief Z: {float(z_ds[fg_ds].min()):.2f}..{float(z_ds[fg_ds].max()):.2f} mm",
+        (10, 19),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.43,
+        (224, 242, 254),
+        1,
+        cv2.LINE_AA,
+    )
+    return canvas

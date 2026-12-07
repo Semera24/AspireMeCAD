@@ -8082,7 +8082,58 @@ class ProjectSession:
             return TwoSidedSetupSpec()
         raw = self.doc.relief_model.get("two_sided_setup") if isinstance(self.doc.relief_model, dict) else None
         if isinstance(raw, dict) and raw:
-            return TwoSidedSetupSpec.from_dict(raw)
+            setup = TwoSidedSetupSpec.from_dict(raw)
+            # Migrate older projects whose CAM setup predates face-specific
+            # assembled relief.  The saved heightfields are authoritative: if
+            # relief exists only on Back, stale Front 3D operations must not
+            # keep showing or machining the former master surface.
+            try:
+                from cnc_vector_studio.cam.pipeline_state import analyze_project_cam_readiness, is_relief_operation
+
+                readiness = analyze_project_cam_readiness(self.doc)
+                has_front_relief = bool(readiness.get("has_front_relief"))
+                has_back_relief = bool(readiness.get("has_back_relief"))
+                changed = False
+                if has_back_relief and setup.job_type != "two_sided":
+                    setup.job_type = "two_sided"
+                    changed = True
+                if has_back_relief and not has_front_relief:
+                    for op in setup.operations:
+                        if is_relief_operation(op) and op.face != "back":
+                            op.face = "back"
+                            op.name = re.sub(r"\bFront\b", "Back", str(op.name))
+                            changed = True
+                elif has_front_relief and not has_back_relief:
+                    for op in setup.operations:
+                        if is_relief_operation(op) and op.face != "front":
+                            op.face = "front"
+                            op.name = re.sub(r"\bBack\b", "Front", str(op.name))
+                            changed = True
+
+                if has_back_relief and not setup.pins:
+                    info = self.list_model_contours_and_holes() if self.doc.paths else {"outer": None}
+                    stock_w = float(self.doc.stock_width_mm or self.doc.physical_width_mm or 400.0)
+                    stock_h = float(self.doc.stock_height_mm or self.doc.physical_height_mm or 400.0)
+                    outer = info.get("outer") or {}
+                    part_w = float(outer.get("width_mm", stock_w * 0.85))
+                    part_h = float(outer.get("height_mm", stock_h * 0.85))
+                    ox = max(0.0, (stock_w - part_w) * 0.5)
+                    oy = max(0.0, (stock_h - part_h) * 0.5)
+                    setup.pins = generate_asymmetric_pins(
+                        stock_w,
+                        stock_h,
+                        (ox, oy, ox + part_w, oy + part_h),
+                        flip_axis=setup.flip_axis,
+                    )
+                    changed = True
+                if changed:
+                    setup.last_setup_change_note = "Updated CAM faces from authoritative saved relief assets."
+                    self.save_two_sided_setup(setup, mark_dirty=False)
+            except Exception:
+                # Preserve compatibility with partially-authored legacy files;
+                # the setup remains editable in Toolpath Studio.
+                pass
+            return setup
 
         # Initialize cleanly from current project geometry (never hardcoded cross values)
         spec = self._ensure_relief_spec()
@@ -8102,7 +8153,12 @@ class ProjectSession:
         oy = max(0.0, (stock_h - ph) * 0.5)
         if setup.job_type == "two_sided":
             setup.pins = generate_asymmetric_pins(stock_w, stock_h, (ox, oy, ox + pw, oy + ph), flip_axis=setup.flip_axis)
-        setup.operations = build_default_operations(setup, has_back=has_back, has_holes=has_holes)
+        setup.operations = build_default_operations(
+            setup,
+            has_back=has_back,
+            has_holes=has_holes,
+            doc=self.doc,
+        )
         self.save_two_sided_setup(setup, mark_dirty=False)
         return setup
 
@@ -8125,6 +8181,9 @@ class ProjectSession:
             self.doc.relief_model["stock_thickness_mm"] = st_th
             self.doc.relief_model["stock_thickness_is_provisional"] = bool(d.get("stock_is_provisional", True))
         if mark_dirty:
+            from cnc_vector_studio.cam.pipeline_state import ensure_pipeline_revisions
+
+            ensure_pipeline_revisions(self.doc)
             self.doc.is_dirty = True
         return d
 

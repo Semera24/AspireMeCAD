@@ -10,9 +10,11 @@ Connected live to ReliefRegionSculptCanvas:
 from __future__ import annotations
 
 import copy
+import hashlib
 from pathlib import Path
 from typing import Any, Callable
 
+import cv2
 import numpy as np
 from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtWidgets import (
@@ -44,13 +46,17 @@ from cnc_vector_studio.relief.region_layers import (
     apply_local_sculpt_brush,
     compose_region_relief_mm,
     compute_foreground_mask_from_rgba,
+    compute_region_z_telemetry,
     decode_sculpt_delta_b64,
     encode_sculpt_delta_b64,
     export_component_handoff_bundle,
     export_composited_16bit_and_stl,
     magic_wand_polygon_from_rgb,
+    render_before_after_clay_rgb,
     render_interactive_relief_rgb,
+    render_orbit_3d_clay_rgb,
     render_raking_and_section_sheet_png,
+    simplify_and_smooth_polygon_uv,
 )
 
 
@@ -110,6 +116,10 @@ class ReliefRegionsPanel(QWidget):
         canvas.duplicate_requested.connect(self.duplicate_selected_region)
         canvas.polygon_completed.connect(self._on_canvas_polygon_completed)
         canvas.polygon_cancelled.connect(self._on_canvas_mode_reset)
+        if hasattr(canvas, "draft_state_changed"):
+            canvas.draft_state_changed.connect(self._on_draft_state_changed)
+        if hasattr(canvas, "orbit_angles_changed"):
+            canvas.orbit_angles_changed.connect(self._on_orbit_angles_changed)
         canvas.brush_stroke_started.connect(self._on_brush_stroke_started)
         canvas.brush_dab_requested.connect(self._on_brush_dab)
         canvas.brush_stroke_finished.connect(self._on_brush_stroke_finished)
@@ -129,120 +139,229 @@ class ReliefRegionsPanel(QWidget):
         lay.setContentsMargins(6, 6, 12, 10)
         lay.setSpacing(6)
 
+        def _spin(lo: float, hi: float, val: float, step: float, suf: str) -> QDoubleSpinBox:
+            sp = QDoubleSpinBox()
+            sp.setRange(lo, hi)
+            sp.setDecimals(2)
+            sp.setSingleStep(step)
+            sp.setValue(val)
+            sp.setSuffix(suf)
+            sp.setMinimumWidth(52)
+            sp.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+            return sp
+
+        def _fit_btn(btn: QPushButton) -> QPushButton:
+            btn.setMinimumWidth(0)
+            btn.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+            return btn
+
         lbl_info = QLabel(
-            "Base depth comes from Relief Model → Pro Depth. "
-            "Relief Regions & Brushes edit only the selected mask (live clay preview; Apply to commit, Cancel to revert)."
+            "<b>Workflow:</b> 1. Select area (Wand or Draw) → 2. Choose an action → "
+            "3. Inspect clean Before | After clay → 4. Accept or Undo.<br>"
+            "<i>Through-cuts stay separate; dark pixels never become holes.</i>"
         )
         lbl_info.setWordWrap(True)
+        lbl_info.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         lbl_info.setStyleSheet(
             "font-size: 10px; color: #1e293b; background: #e0f2fe; border: 1px solid #7dd3fc; "
             "border-radius: 5px; padding: 5px 6px;"
         )
         lay.addWidget(lbl_info)
 
-        # Quick View Mode Bar (Source | Clay | Source + Clay) + Show Mask + Before/After
+        # Quick View Mode Bar (Source | Clay | Src+Clay | Before|After | 3D Orbit)
         vm_row = QHBoxLayout()
         vm_row.setSpacing(3)
-        self.btn_view_source = QPushButton("Source")
+        self.btn_view_source = _fit_btn(QPushButton("Source"))
         self.btn_view_source.setCheckable(True)
-        self.btn_view_source.setMinimumWidth(0)
-        self.btn_view_source.setToolTip("Show approved color source photo only (100% photo, 0% clay).\nScope: Display only — does NOT change exported relief.")
+        self.btn_view_source.setToolTip("Show color source photo clearly so you can see hairlines, face, and halo while selecting.\nDisplay only — does not change exported relief.")
         self.btn_view_source.clicked.connect(lambda: self.set_canvas_view_mode("source"))
 
-        self.btn_view_clay = QPushButton("Clay")
+        self.btn_view_clay = _fit_btn(QPushButton("Clay"))
         self.btn_view_clay.setCheckable(True)
-        self.btn_view_clay.setMinimumWidth(0)
-        self.btn_view_clay.setToolTip("Show pure 3D clay relief with color hidden so you can judge true carved shape.\nScope: Display only — does NOT change exported relief.")
+        self.btn_view_clay.setToolTip("Show pure raking-light clay with source color hidden.\nDisplay only — does not change exported relief.")
         self.btn_view_clay.clicked.connect(lambda: self.set_canvas_view_mode("clay"))
 
-        self.btn_view_overlay = QPushButton("Src+Clay")
+        self.btn_view_overlay = _fit_btn(QPushButton("Src+Clay"))
         self.btn_view_overlay.setCheckable(True)
         self.btn_view_overlay.setChecked(True)
-        self.btn_view_overlay.setMinimumWidth(0)
-        self.btn_view_overlay.setToolTip("Blend approved source photo over live 3D clay relief (use Source Overlay slider to adjust opacity).\nScope: Display only — does NOT change exported relief.")
+        self.btn_view_overlay.setToolTip("Blend source photo gently over live clay.\nDisplay only — does not change exported relief.")
         self.btn_view_overlay.clicked.connect(lambda: self.set_canvas_view_mode("overlay"))
+
+        self.btn_before_after = _fit_btn(QPushButton("Before | After"))
+        self.btn_before_after.setCheckable(True)
+        self.btn_before_after.setToolTip(
+            "Side-by-side BEFORE | AFTER comparison in pure clay — zero mask fill, nodes, handles, or source color covering the clay.\n"
+            "Display only — does not change exported relief."
+        )
+        self.btn_before_after.toggled.connect(self._on_before_after_toggled)
+
+        self.btn_view_orbit = _fit_btn(QPushButton("3D Orbit"))
+        self.btn_view_orbit.setCheckable(True)
+        self.btn_view_orbit.setToolTip("Interactive orbitable 3D raking-light clay view. Drag to orbit or tilt to a side profile.\nDisplay only — does not change exported relief.")
+        self.btn_view_orbit.clicked.connect(lambda: self.set_canvas_view_mode("orbit_3d"))
 
         vm_row.addWidget(self.btn_view_source, 1)
         vm_row.addWidget(self.btn_view_clay, 1)
         vm_row.addWidget(self.btn_view_overlay, 1)
         lay.addLayout(vm_row)
 
+        vm_row2 = QHBoxLayout()
+        vm_row2.setSpacing(3)
+        vm_row2.addWidget(self.btn_before_after, 2)
+        vm_row2.addWidget(self.btn_view_orbit, 1)
+        self.btn_side_profile = _fit_btn(QPushButton("Side View"))
+        self.btn_side_profile.setToolTip("Tilt 3D Orbit clay to a low side profile (14° pitch) so you can judge how far the hair stands outward.")
+        self.btn_side_profile.clicked.connect(self._show_side_profile_3d)
+        vm_row2.addWidget(self.btn_side_profile, 1)
+        lay.addLayout(vm_row2)
+
         vis_bar = QHBoxLayout()
         vis_bar.setSpacing(4)
         self.chk_show_mask = QCheckBox("Show Mask")
         self.chk_show_mask.setChecked(True)
-        self.chk_show_mask.setToolTip("Show or hide the selected mask outline and handles so you can inspect pure clay.\nScope: Display only — does NOT change exported relief.")
+        self.chk_show_mask.setToolTip("One-click toggle to show or hide mask outline and handles so you can inspect unobstructed clay.")
         self.chk_show_mask.toggled.connect(self._on_show_mask_toggled)
-        self.btn_before_after = QPushButton("Before / After")
-        self.btn_before_after.setCheckable(True)
-        self.btn_before_after.setMinimumWidth(0)
-        self.btn_before_after.setToolTip("Toggle between BEFORE (pre-edit or selected region off) and AFTER in live clay.\nScope: Display only — does NOT change exported relief.")
-        self.btn_before_after.toggled.connect(self._on_before_after_toggled)
+        self.combo_light = QComboBox()
+        self.combo_light.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.combo_light.setMinimumContentsLength(8)
+        self.combo_light.addItem("Left Light", "left")
+        self.combo_light.addItem("Right Light", "right")
+        self.combo_light.addItem("Top Light", "top")
+        self.combo_light.setToolTip("Virtual raking-light direction on clay (display only).")
+        self.combo_light.currentIndexChanged.connect(lambda _i: self.refresh_live_canvas())
         vis_bar.addWidget(self.chk_show_mask, 1)
-        vis_bar.addWidget(self.btn_before_after, 1)
+        vis_bar.addWidget(self.combo_light, 1)
         lay.addLayout(vis_bar)
 
+        src_row = QHBoxLayout()
+        src_row.setSpacing(4)
+        src_row.addWidget(QLabel("Surface:"))
+        self.combo_surface_source = QComboBox()
+        self.combo_surface_source.setToolTip(
+            "Choose which surface Relief Regions edits: the project's saved Assembled 3D Relief (Front/Back) "
+            "or the flat source photo."
+        )
+        self.combo_surface_source.addItem("Auto (Assembled 3D / Source)", "auto")
+        self.combo_surface_source.addItem("Source Photo (Front)", "photo:front")
+        self.combo_surface_source.currentIndexChanged.connect(self._on_surface_source_changed)
+        src_row.addWidget(self.combo_surface_source, 1)
+        lay.addLayout(src_row)
+
+        self.lbl_surface_banner = QLabel("Surface: Auto")
+        self.lbl_surface_banner.setWordWrap(True)
+        self.lbl_surface_banner.setStyleSheet(
+            "font-size: 10px; font-weight: 600; color: #0f766e; background: #f0fdfa; "
+            "border: 1px solid #99f6e4; border-radius: 4px; padding: 3px 6px;"
+        )
+        lay.addWidget(self.lbl_surface_banner)
+
+        # Unmistakable Unfinished Drawing Banner (shown whenever Draw/Add/Subtract is active)
+        self.draft_banner_frame = QFrame()
+        self.draft_banner_frame.setStyleSheet(
+            "QFrame { background: #fef3c7; border: 1.5px solid #f59e0b; border-radius: 5px; }"
+        )
+        db_v = QVBoxLayout(self.draft_banner_frame)
+        db_v.setContentsMargins(6, 5, 6, 5)
+        db_v.setSpacing(4)
+        self.lbl_draft_status = QLabel("⚠ Unfinished drawing — click Finish (Enter) or Cancel (Esc).")
+        self.lbl_draft_status.setWordWrap(True)
+        self.lbl_draft_status.setStyleSheet("font-size: 10px; font-weight: 700; color: #92400e; border: none;")
+        db_btns = QHBoxLayout()
+        db_btns.setSpacing(4)
+        self.btn_finish_draw = QPushButton("✓ Finish Drawing")
+        self.btn_finish_draw.setStyleSheet("background:#15803d; color:white; font-weight:700; padding:4px; border-radius:4px;")
+        self.btn_finish_draw.clicked.connect(self._on_finish_drawing_btn)
+        self.btn_cancel_draw = QPushButton("✕ Cancel Drawing")
+        self.btn_cancel_draw.setStyleSheet("background:#b91c1c; color:white; font-weight:700; padding:4px; border-radius:4px;")
+        self.btn_cancel_draw.clicked.connect(self._on_cancel_drawing_btn)
+        db_btns.addWidget(self.btn_finish_draw, 1)
+        db_btns.addWidget(self.btn_cancel_draw, 1)
+        db_v.addWidget(self.lbl_draft_status)
+        db_v.addLayout(db_btns)
+        self.draft_banner_frame.hide()
+        lay.addWidget(self.draft_banner_frame)
+
         # ---------------------------------------------------------------------
-        # 1. REGIONS LIST & DRAWING TOOLS
+        # 1. SELECT AREA (WAND + ADD/SUBTRACT + SIMPLIFY + REGIONS LIST)
         # ---------------------------------------------------------------------
-        grp_list = QGroupBox("1. Relief Regions")
+        grp_list = QGroupBox("1. Select Area")
         ll = QVBoxLayout(grp_list)
         ll.setContentsMargins(8, 10, 8, 8)
         ll.setSpacing(5)
 
         draw_row = QHBoxLayout()
         draw_row.setSpacing(3)
-        self.btn_select_mode = QPushButton("Select")
-        self.btn_select_mode.setToolTip("Select/Edit Region: click outline to select, drag inside to move, drag boxes to resize, drag vertices to reshape.")
-        self.btn_select_mode.setMinimumWidth(0)
-        self.btn_select_mode.setStyleSheet("background:#0f766e; color:white; font-weight:700; padding:4px; border-radius:4px;")
-        self.btn_select_mode.clicked.connect(lambda: self.start_canvas_mode("select"))
-        self.btn_draw_new = QPushButton("Draw")
-        self.btn_draw_new.setToolTip("Draw Region: click points or drag lasso, Enter/Double-click to close.")
-        self.btn_draw_new.setMinimumWidth(0)
-        self.btn_draw_new.setStyleSheet("background:#0284c7; color:white; font-weight:700; padding:4px; border-radius:4px;")
+        self.btn_wand = _fit_btn(QPushButton("Wand"))
+        self.btn_wand.setToolTip("Magic Wand: click once on dark hair or any color in the source image to auto-mask it cleanly.")
+        self.btn_wand.setStyleSheet("background:#7e22ce; color:white; font-weight:700; padding:4px 2px; border-radius:4px;")
+        self.btn_wand.clicked.connect(self._start_wand_mode)
+
+        self.btn_draw_new = _fit_btn(QPushButton("Draw"))
+        self.btn_draw_new.setToolTip("Draw a new mask polygon or freehand lasso. Click Finish (Enter) when done or Cancel (Esc).")
+        self.btn_draw_new.setStyleSheet("background:#0284c7; color:white; font-weight:700; padding:4px 2px; border-radius:4px;")
         self.btn_draw_new.clicked.connect(lambda: self.start_canvas_mode("draw_new"))
-        self.btn_wand = QPushButton("Wand")
-        self.btn_wand.setToolTip("Magic Wand: click once on any colored area (hair, book, halo) to auto-create an editable mask.")
-        self.btn_wand.setMinimumWidth(0)
-        self.btn_wand.setStyleSheet("background:#7e22ce; color:white; font-weight:700; padding:4px; border-radius:4px;")
-        self.btn_wand.clicked.connect(lambda: self.start_canvas_mode("wand"))
-        self.btn_sub_reg = QPushButton("Sub")
-        self.btn_sub_reg.setToolTip("Subtract Area: cut a hole out of the selected region.")
-        self.btn_sub_reg.setMinimumWidth(0)
+
+        self.btn_add_reg = _fit_btn(QPushButton("+Add"))
+        self.btn_add_reg.setToolTip("Add to current mask: draw an extra area to include in the selected region.")
+        self.btn_add_reg.clicked.connect(lambda: self.start_canvas_mode("add_area"))
+
+        self.btn_sub_reg = _fit_btn(QPushButton("−Sub"))
+        self.btn_sub_reg.setToolTip("Subtract from current mask: exclude face, halo, or unwanted area from the selected region.")
         self.btn_sub_reg.clicked.connect(lambda: self.start_canvas_mode("subtract"))
-        draw_row.addWidget(self.btn_select_mode, 1)
-        draw_row.addWidget(self.btn_draw_new, 1)
+
+        self.btn_select_mode = _fit_btn(QPushButton("Edit"))
+        self.btn_select_mode.setToolTip("Select / reshape existing mask vertices or drag to reposition.")
+        self.btn_select_mode.setStyleSheet("background:#0f766e; color:white; font-weight:700; padding:4px 2px; border-radius:4px;")
+        self.btn_select_mode.clicked.connect(lambda: self.start_canvas_mode("select"))
+
         draw_row.addWidget(self.btn_wand, 1)
+        draw_row.addWidget(self.btn_draw_new, 1)
+        draw_row.addWidget(self.btn_add_reg, 1)
         draw_row.addWidget(self.btn_sub_reg, 1)
+        draw_row.addWidget(self.btn_select_mode, 1)
         ll.addLayout(draw_row)
 
-        self.chk_show_all_outlines = QCheckBox("Show All Outlines")
-        self.chk_show_all_outlines.setToolTip("Unchecked = show only the selected region's outline and handles.")
-        self.chk_show_all_outlines.setChecked(False)
-        self.chk_show_all_outlines.toggled.connect(self._on_show_all_outlines_toggled)
-        ll.addWidget(self.chk_show_all_outlines)
+        # Wand Threshold + Wand Action (New / +Add / -Sub) + Simplify/Smooth Boundary
+        wand_row = QHBoxLayout()
+        wand_row.setSpacing(4)
+        wand_row.addWidget(QLabel("Wand:"))
+        self.combo_wand_op = QComboBox()
+        self.combo_wand_op.addItem("New Mask", "wand")
+        self.combo_wand_op.addItem("+ Add", "wand_add")
+        self.combo_wand_op.addItem("− Subtract", "wand_subtract")
+        self.combo_wand_op.setToolTip("Choose whether clicking with Wand creates a new mask, adds to the selected mask, or subtracts from it.")
+        wand_row.addWidget(self.combo_wand_op, 1)
+        self.slider_wand_thresh = QSlider(Qt.Orientation.Horizontal)
+        self.slider_wand_thresh.setRange(8, 65)
+        self.slider_wand_thresh.setValue(26)
+        self.slider_wand_thresh.setToolTip("Adjustable Wand color/darkness threshold (lower = stricter dark-hair match, higher = broader match).")
+        self.lbl_wand_thresh = QLabel("26")
+        self.lbl_wand_thresh.setMinimumWidth(20)
+        self.slider_wand_thresh.valueChanged.connect(lambda v: self.lbl_wand_thresh.setText(str(v)))
+        wand_row.addWidget(QLabel("Thr:"))
+        wand_row.addWidget(self.slider_wand_thresh, 2)
+        wand_row.addWidget(self.lbl_wand_thresh)
+        ll.addLayout(wand_row)
 
-        # Inline Apply / Cancel bar for in-progress Move / Resize / Vertex transforms
-        tx_row = QHBoxLayout()
-        tx_row.setSpacing(4)
-        self.btn_apply_tx = QPushButton("✓ Apply")
-        self.btn_apply_tx.setToolTip("Commit move, resize, or vertex edit (Enter)")
-        self.btn_apply_tx.setMinimumWidth(0)
-        self.btn_apply_tx.setEnabled(False)
-        self.btn_apply_tx.setStyleSheet("background:#15803d; color:white; font-weight:700; padding:4px; border-radius:4px;")
-        self.btn_apply_tx.clicked.connect(self.apply_pending_transform)
-        self.btn_cancel_tx = QPushButton("✕ Cancel")
-        self.btn_cancel_tx.setToolTip("Cancel in-progress transform (Esc)")
-        self.btn_cancel_tx.setMinimumWidth(0)
-        self.btn_cancel_tx.setEnabled(False)
-        self.btn_cancel_tx.clicked.connect(self.cancel_pending_transform)
-        tx_row.addWidget(self.btn_apply_tx, 1)
-        tx_row.addWidget(self.btn_cancel_tx, 1)
-        ll.addLayout(tx_row)
+        mask_util_row = QHBoxLayout()
+        mask_util_row.setSpacing(3)
+        self.btn_simplify_mask = _fit_btn(QPushButton("Smooth Edge"))
+        self.btn_simplify_mask.setToolTip("Cleanly smooths jagged mask vertices while preserving hairline, face, and halo edges.")
+        self.btn_simplify_mask.clicked.connect(self.simplify_selected_mask_boundary)
+        self.btn_quick_add_pt = _fit_btn(QPushButton("+ Node"))
+        self.btn_quick_add_pt.setToolTip("Insert a new node (or simply click anywhere on any mask edge where the green '+' dot appears!).")
+        self.btn_quick_add_pt.clicked.connect(self._on_add_vertex_btn)
+        self.btn_quick_del_pt = _fit_btn(QPushButton("− Del Node"))
+        self.btn_quick_del_pt.setToolTip("Delete the selected yellow node (or press Delete/Backspace, or Option+Click any node).")
+        self.btn_quick_del_pt.clicked.connect(self._on_remove_vertex_btn)
+        mask_util_row.addWidget(self.btn_simplify_mask, 2)
+        mask_util_row.addWidget(self.btn_quick_add_pt, 1)
+        mask_util_row.addWidget(self.btn_quick_del_pt, 1)
+        ll.addLayout(mask_util_row)
 
         self.list_regions = QListWidget()
-        self.list_regions.setMinimumHeight(118)
+        self.list_regions.setMinimumHeight(88)
+        self.list_regions.setMaximumHeight(130)
         self.list_regions.currentRowChanged.connect(self._on_region_selected)
         ll.addWidget(self.list_regions)
 
@@ -265,67 +384,201 @@ class ReliefRegionsPanel(QWidget):
         act_row.addWidget(btn_dn, 1)
         act_row.addWidget(btn_del, 1)
         ll.addLayout(act_row)
-
-        cp_row = QHBoxLayout()
-        cp_row.setSpacing(3)
-        self.btn_copy_reg = QPushButton("Copy")
-        self.btn_copy_reg.setToolTip("Copy selected region — or copy selected vertex node if a point is selected (Cmd+C)")
-        self.btn_copy_reg.setMinimumWidth(0)
-        self.btn_copy_reg.clicked.connect(self.copy_selected)
-        self.btn_paste_reg = QPushButton("Paste")
-        self.btn_paste_reg.setToolTip("Paste copied region or vertex node (Cmd+V)")
-        self.btn_paste_reg.setMinimumWidth(0)
-        self.btn_paste_reg.clicked.connect(lambda: self.paste_clipboard())
-        self.btn_mirror_reg = QPushButton("Mirror H")
-        self.btn_mirror_reg.setToolTip("Duplicate & mirror selected region horizontally (e.g., Left Eye -> Right Eye)")
-        self.btn_mirror_reg.setMinimumWidth(0)
-        self.btn_mirror_reg.clicked.connect(self.duplicate_mirrored_h)
-        cp_row.addWidget(self.btn_copy_reg, 1)
-        cp_row.addWidget(self.btn_paste_reg, 1)
-        cp_row.addWidget(self.btn_mirror_reg, 1)
-        ll.addLayout(cp_row)
         lay.addWidget(grp_list)
 
         # ---------------------------------------------------------------------
-        # 2. SELECTED REGION SETTINGS (Physical mm)
+        # 2. CHOOSE AN ACTION & PREVIEW (PLAIN-LANGUAGE WOOD CARVING CONTROLS)
         # ---------------------------------------------------------------------
-        grp_ed = QGroupBox("2. Region Settings (Physical mm)")
+        grp_ed = QGroupBox("2. Choose Action && Preview")
         ef = QFormLayout(grp_ed)
         ef.setContentsMargins(8, 10, 8, 8)
-        ef.setSpacing(4)
+        ef.setSpacing(5)
         ef.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.ExpandingFieldsGrow)
 
-        def _spin(lo: float, hi: float, val: float, step: float, suf: str) -> QDoubleSpinBox:
-            sp = QDoubleSpinBox()
-            sp.setRange(lo, hi)
-            sp.setDecimals(2)
-            sp.setSingleStep(step)
-            sp.setValue(val)
-            sp.setSuffix(suf)
-            sp.setMinimumWidth(52)
-            sp.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
-            return sp
-
         self.txt_reg_name = QLineEdit()
-        self.txt_reg_name.setPlaceholderText("Region name...")
-        ef.addRow("Name:", self.txt_reg_name)
+        self.txt_reg_name.setPlaceholderText("e.g., Child's Hair, Face (Protected)...")
+        ef.addRow("Area Name:", self.txt_reg_name)
+
+        self.combo_action = QComboBox()
+        self.combo_action.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.combo_action.setMinimumContentsLength(10)
+        self.combo_action.addItem("↑ Raise outward (+mm)", "raise_outward")
+        self.combo_action.addItem("↓ Recess inward (−mm)", "recess_inward")
+        self.combo_action.addItem("↕ Set absolute Z (0–4 mm)", "set_absolute")
+        self.combo_action.addItem("≈ Smooth surface", "smooth")
+        self.combo_action.addItem("▬ Flatten / level area", "flatten")
+        self.combo_action.addItem("↺ Restore original", "restore_original")
+        self.combo_action.addItem("🛡 Protect from edits", "protect")
+        self.combo_action.setToolTip(
+            "Choose a clear physical wood-carving action for the selected area:\n"
+            "• Raise outward: lifts the existing surface outward by +mm (preserves organic contours).\n"
+            "• Recess inward: lowers the existing surface inward by −mm.\n"
+            "• Set absolute height: sets Z height directly within 0–4 mm (reports whether it raises or lowers).\n"
+            "• Smooth / Flatten / Restore original / Protect from later edits."
+        )
+        self.combo_action.currentIndexChanged.connect(self._on_action_mode_changed)
+        ef.addRow("Action:", self.combo_action)
+
+        # Context-sensitive primary action amount spinboxes
+        self.lbl_primary_param = QLabel("Raise by:")
+        self.spin_action_mm = _spin(0.0, 4.0, 0.35, 0.05, " mm")
+        self.spin_action_mm.setToolTip("Physical change in millimeters (respects the 0.00–4.00 mm relief limit).")
+        self.spin_action_mm.valueChanged.connect(self._on_primary_action_value_changed)
+        ef.addRow(self.lbl_primary_param, self.spin_action_mm)
+
+        self.lbl_secondary_param = QLabel("Blend / Strength:")
+        self.spin_action_pct = _spin(0.0, 100.0, 100.0, 5.0, " %")
+        self.spin_action_pct.setToolTip("Strength (0–100%) for Smooth, Flatten, or Absolute Height blending.")
+        self.spin_action_pct.valueChanged.connect(self._on_primary_action_value_changed)
+        ef.addRow(self.lbl_secondary_param, self.spin_action_pct)
+
+        self.lbl_action_explain = QLabel("Select or create a region to preview its Z change.")
+        self.lbl_action_explain.setWordWrap(True)
+        self.lbl_action_explain.setStyleSheet(
+            "font-size: 10px; color: #0f172a; background: #f8fafc; border: 1px solid #cbd5e1; "
+            "border-radius: 5px; padding: 6px;"
+        )
+        ef.addRow(self.lbl_action_explain)
+
+        # Prominent Accept / Cancel bar (Step 4: Accept or Undo)
+        tx_row = QHBoxLayout()
+        tx_row.setSpacing(4)
+        self.btn_apply_reg = QPushButton("✓ Accept Edit")
+        self.btn_apply_reg.setToolTip("Accept and commit this edit onto the Undo stack (Enter). Press Cmd+Z anytime to Undo.")
+        self.btn_apply_reg.setStyleSheet(
+            "QPushButton { background:#15803d; color:white; font-weight:700; padding:6px; border-radius:4px; }"
+            "QPushButton:disabled { background:#cbd5e1; color:#64748b; font-weight:600; }"
+        )
+        self.btn_apply_reg.clicked.connect(self._on_apply_region_edits)
+        self.btn_apply_tx = self.btn_apply_reg  # Alias for backwards compatibility with transform tests
+        self.btn_cancel_tx = QPushButton("✕ Cancel / Revert")
+        self.btn_cancel_tx.setToolTip("Discard uncommitted preview changes and restore previous state (Esc).")
+        self.btn_cancel_tx.setEnabled(False)
+        self.btn_cancel_tx.setStyleSheet(
+            "QPushButton { background:#b91c1c; color:white; font-weight:700; padding:6px; border-radius:4px; }"
+            "QPushButton:disabled { background:#e2e8f0; color:#94a3b8; font-weight:600; }"
+        )
+        self.btn_cancel_tx.clicked.connect(self.cancel_pending_transform)
+        tx_row.addWidget(self.btn_apply_reg, 2)
+        tx_row.addWidget(self.btn_cancel_tx, 1)
+        ef.addRow(tx_row)
+
+        self.lbl_confirm_banner = QLabel("")
+        self.lbl_confirm_banner.setWordWrap(True)
+        self.lbl_confirm_banner.hide()
+        ef.addRow(self.lbl_confirm_banner)
+        self._confirm_timer = QTimer(self)
+        self._confirm_timer.setSingleShot(True)
+        self._confirm_timer.timeout.connect(self.lbl_confirm_banner.hide)
+        lay.addWidget(grp_ed)
+
+        # Live Cursor Physical Z + Remaining Wood Readout
+        self.lbl_cursor_z = QLabel("Cursor: Move over relief for Current Z, Proposed Z, Δ mm & Remaining Wood")
+        self.lbl_cursor_z.setWordWrap(True)
+        self.lbl_cursor_z.setStyleSheet(
+            "font-size: 10px; font-weight: 600; color: #0369a1; background: #f0f9ff; "
+            "border: 1px solid #bae6fd; border-radius: 4px; padding: 5px 6px;"
+        )
+        lay.addWidget(self.lbl_cursor_z)
+
+        # ---------------------------------------------------------------------
+        # 3. COLLAPSIBLE ADVANCED CONTROLS (SAFE DEFAULTS + PLAIN TOOLTIPS)
+        # ---------------------------------------------------------------------
+        self.btn_toggle_advanced = QPushButton("▸ Advanced Controls (Feather, Dome, Brushes, Nodes, AI Depth)")
+        self.btn_toggle_advanced.setCheckable(True)
+        self.btn_toggle_advanced.setChecked(False)
+        self.btn_toggle_advanced.setStyleSheet(
+            "text-align: left; font-size: 10px; font-weight: 700; color: #334155; "
+            "background: #f1f5f9; border: 1px solid #cbd5e1; border-radius: 4px; padding: 5px 8px;"
+        )
+        self.btn_toggle_advanced.toggled.connect(self._on_toggle_advanced)
+        lay.addWidget(self.btn_toggle_advanced)
+
+        self.advanced_container = QWidget()
+        adv_lay = QVBoxLayout(self.advanced_container)
+        adv_lay.setContentsMargins(0, 2, 0, 2)
+        adv_lay.setSpacing(6)
+
+        grp_adv_reg = QGroupBox("Advanced Region Shaping && Nodes")
+        af = QFormLayout(grp_adv_reg)
+        af.setContentsMargins(8, 10, 8, 8)
+        af.setSpacing(4)
+        af.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.ExpandingFieldsGrow)
 
         flags_row = QHBoxLayout()
         flags_row.setSpacing(4)
         self.chk_reg_vis = QCheckBox("Visible")
         self.chk_reg_vis.setChecked(True)
         self.chk_reg_vis.toggled.connect(self._on_vis_checkbox_toggled)
-        self.chk_reg_lock = QCheckBox("Lock")
+        self.chk_reg_lock = QCheckBox("Lock/Protect")
         self.chk_reg_lock.toggled.connect(self._on_lock_checkbox_toggled)
-        self.chk_reg_protect = QCheckBox("Protect")
-        self.chk_reg_protect.setToolTip("Protect locked adjacent regions from being altered by this region.")
+        self.chk_reg_protect = QCheckBox("Respect Protected")
+        self.chk_reg_protect.setToolTip("When checked, this region will never alter any protected/locked adjacent region.")
         self.chk_reg_protect.setChecked(True)
         flags_row.addWidget(self.chk_reg_vis)
         flags_row.addWidget(self.chk_reg_lock)
         flags_row.addWidget(self.chk_reg_protect)
-        ef.addRow(flags_row)
+        af.addRow(flags_row)
 
-        # Numeric Mask Position & Size (mm) + Add/Remove Vertex (Aspire-style precision)
+        self.chk_show_all_outlines = QCheckBox("Show All Region Outlines")
+        self.chk_show_all_outlines.setToolTip("Display outlines for all regions instead of only the active one.")
+        self.chk_show_all_outlines.setChecked(False)
+        self.chk_show_all_outlines.toggled.connect(self._on_show_all_outlines_toggled)
+        af.addRow(self.chk_show_all_outlines)
+
+        self.chk_show_section_line = QCheckBox("Show Cross-Section Line")
+        self.chk_show_section_line.setToolTip("Optional yellow dashed cross-section reference line (hidden by default so clay stays unobstructed).")
+        self.chk_show_section_line.setChecked(False)
+        self.chk_show_section_line.toggled.connect(
+            lambda c: self._canvas.set_show_section_line(bool(c)) if self._canvas is not None and hasattr(self._canvas, "set_show_section_line") else None
+        )
+        af.addRow(self.chk_show_section_line)
+
+        self.spin_feather = _spin(0.3, 15.0, 2.2, 0.2, " mm")
+        self.spin_feather.setToolTip("Soft transition width along the mask edge so raised/recessed areas blend smoothly without a hard step (safe default: 2.2 mm).")
+        self.spin_feather.valueChanged.connect(lambda _v: self._on_live_setting_changed())
+        af.addRow("Edge Blend:", self.spin_feather)
+
+        self.spin_dome = _spin(-2.0, 4.0, 0.0, 0.05, " mm")
+        self.spin_dome.setToolTip("Adds a gentle rounded convex fullness (+) peaking near the center of the mask so hair or cheeks look sculpted, not flat.")
+        self.spin_dome.valueChanged.connect(lambda _v: self._on_live_setting_changed())
+        af.addRow("Roundness / Dome:", self.spin_dome)
+
+        self.spin_strands = _spin(0.0, 0.60, 0.0, 0.05, " mm")
+        self.spin_strands.setToolTip("Optional shallow combed hair wave ridges (0.00 = off; never creates deep trenches).")
+        self.spin_strands.valueChanged.connect(lambda _v: self._on_live_setting_changed())
+        af.addRow("Hair Wave Texture:", self.spin_strands)
+
+        self.combo_combine = QComboBox()
+        self.combo_combine.addItem("Blend (Default — Smooth Transition)", "blend")
+        self.combo_combine.addItem("Merge Highest (Avoid Double Bumps)", "merge_high")
+        self.combo_combine.addItem("Add Delta", "add")
+        self.combo_combine.setToolTip("How this region combines with the surface underneath. Default 'Blend' is safest for wood relief.")
+        self.combo_combine.currentIndexChanged.connect(lambda _i: self._on_live_setting_changed())
+        af.addRow("Combine Mode:", self.combo_combine)
+
+        # Direct low-level numeric fields kept synchronized with Action Mode for backwards compatibility
+        self.spin_raise = _spin(-4.0, 4.0, 0.0, 0.05, " mm")
+        self.spin_raise.setToolTip("Direct relative height offset (+ raises, − lowers). Synced with Raise/Recess action.")
+        self.spin_raise.valueChanged.connect(lambda _v: self._on_live_setting_changed())
+        af.addRow("Raw Offset:", self.spin_raise)
+
+        self.spin_flat_z = _spin(0.0, 4.0, 2.5, 0.05, " mm")
+        self.spin_flat_z.setToolTip("Absolute Z target (0–4 mm). Used by Set Absolute Height or Flatten.")
+        self.spin_flat_z.valueChanged.connect(lambda _v: self._on_live_setting_changed())
+        af.addRow("Target Z:", self.spin_flat_z)
+
+        self.spin_flat_blend = _spin(0.0, 100.0, 0.0, 5.0, " %")
+        self.spin_flat_blend.setToolTip("Blend percentage toward Target Z (0% = off, 100% = full target).")
+        self.spin_flat_blend.valueChanged.connect(lambda _v: self._on_live_setting_changed())
+        af.addRow("Target Blend:", self.spin_flat_blend)
+
+        self.spin_smooth = _spin(0.0, 100.0, 0.0, 5.0, " %")
+        self.spin_smooth.setToolTip("Local surface smoothing inside the selected mask (0–100%).")
+        self.spin_smooth.valueChanged.connect(lambda _v: self._on_live_setting_changed())
+        af.addRow("Smoothness:", self.spin_smooth)
+
+        # Numeric Mask Position & Size (mm) + Vertex tools
         pos_row = QHBoxLayout()
         pos_row.setSpacing(3)
         self.spin_pos_x = _spin(0.0, 2000.0, 130.0, 0.5, "")
@@ -338,7 +591,7 @@ class ReliefRegionsPanel(QWidget):
         self.spin_pos_y.valueChanged.connect(lambda _v: self._on_numeric_transform_changed("pos"))
         pos_row.addWidget(self.spin_pos_x, 1)
         pos_row.addWidget(self.spin_pos_y, 1)
-        ef.addRow("Pos (mm):", pos_row)
+        af.addRow("Pos (mm):", pos_row)
 
         size_row = QHBoxLayout()
         size_row.setSpacing(3)
@@ -352,7 +605,7 @@ class ReliefRegionsPanel(QWidget):
         self.spin_size_h.valueChanged.connect(lambda _v: self._on_numeric_transform_changed("h"))
         size_row.addWidget(self.spin_size_w, 1)
         size_row.addWidget(self.spin_size_h, 1)
-        ef.addRow("Size (mm):", size_row)
+        af.addRow("Size (mm):", size_row)
 
         vtx_row = QHBoxLayout()
         vtx_row.setSpacing(4)
@@ -360,100 +613,36 @@ class ReliefRegionsPanel(QWidget):
         self.chk_keep_aspect.setChecked(True)
         self.btn_add_vertex = QPushButton("+ Pt")
         self.btn_add_vertex.setMinimumWidth(0)
-        self.btn_add_vertex.setToolTip("Insert a vertex on the longest edge (or double-click any edge on canvas)")
+        self.btn_add_vertex.setToolTip("Insert a vertex on the longest edge (or double-click any edge on canvas).")
         self.btn_add_vertex.clicked.connect(self._on_add_vertex_btn)
         self.btn_rem_vertex = QPushButton("− Pt")
         self.btn_rem_vertex.setMinimumWidth(0)
-        self.btn_rem_vertex.setToolTip("Remove selected vertex (or right-click / Alt+click a vertex on canvas)")
+        self.btn_rem_vertex.setToolTip("Remove selected vertex (or right-click / Alt+click a vertex on canvas).")
         self.btn_rem_vertex.clicked.connect(self._on_remove_vertex_btn)
         vtx_row.addWidget(self.chk_keep_aspect, 2)
         vtx_row.addWidget(self.btn_add_vertex, 1)
         vtx_row.addWidget(self.btn_rem_vertex, 1)
-        ef.addRow(vtx_row)
+        af.addRow(vtx_row)
 
-        self.combo_combine = QComboBox()
-        self.combo_combine.addItem("Blend / Replace", "blend")
-        self.combo_combine.addItem("Merge Highest (Aspire)", "merge_high")
-        self.combo_combine.addItem("Add (+Delta)", "add")
-        self.combo_combine.setToolTip(
-            "How this region combines with the relief underneath:\n"
-            "• Blend / Replace: smoothly replaces underlying depth (e.g., leveling dark hair or eye pits).\n"
-            "• Merge Highest (Aspire): keeps whichever height is higher — avoids double-bumps on overlapping shapes.\n"
-            "• Add (+Delta): adds this region's height change on top of existing detail.\n"
-            "Scope: Selected region only · Changes exported 16-bit PNG & STL."
-        )
-        self.combo_combine.currentIndexChanged.connect(lambda _i: self._on_live_setting_changed())
-        ef.addRow("Combine:", self.combo_combine)
+        cp_row = QHBoxLayout()
+        cp_row.setSpacing(3)
+        self.btn_copy_reg = QPushButton("Copy")
+        self.btn_copy_reg.setMinimumWidth(0)
+        self.btn_copy_reg.clicked.connect(self.copy_selected)
+        self.btn_paste_reg = QPushButton("Paste")
+        self.btn_paste_reg.setMinimumWidth(0)
+        self.btn_paste_reg.clicked.connect(lambda: self.paste_clipboard())
+        self.btn_mirror_reg = QPushButton("Mirror H")
+        self.btn_mirror_reg.setMinimumWidth(0)
+        self.btn_mirror_reg.clicked.connect(self.duplicate_mirrored_h)
+        cp_row.addWidget(self.btn_copy_reg, 1)
+        cp_row.addWidget(self.btn_paste_reg, 1)
+        cp_row.addWidget(self.btn_mirror_reg, 1)
+        af.addRow(cp_row)
+        adv_lay.addWidget(grp_adv_reg)
 
-        self.spin_feather = _spin(0.3, 15.0, 2.2, 0.2, " mm")
-        self.spin_feather.setToolTip(
-            "Soft transition width along the mask edge so the edit blends smoothly without a hard step.\n"
-            "Scope: Selected region only · Units: mm · Changes exported 16-bit PNG & STL."
-        )
-        self.spin_feather.valueChanged.connect(lambda _v: self._on_live_setting_changed())
-        ef.addRow("Edge Blend:", self.spin_feather)
-
-        self.spin_raise = _spin(-6.0, 6.0, 0.0, 0.1, " mm")
-        self.spin_raise.setToolTip(
-            "Raises (+) or lowers (-) the entire selected region uniformly.\n"
-            "Scope: Selected region only · Units: mm · Changes exported 16-bit PNG & STL."
-        )
-        self.spin_raise.valueChanged.connect(lambda _v: self._on_live_setting_changed())
-        ef.addRow("Height Offset:", self.spin_raise)
-
-        self.spin_flat_z = _spin(0.0, 15.0, 3.0, 0.1, " mm")
-        self.spin_flat_z.setToolTip(
-            "Target surface height (in mm) that this region moves toward when 'Pull to Target' > 0%.\n"
-            "Example: set 2.8 mm on dark hair or lips to lift dark-pixel pits to a clean carving level.\n"
-            "Scope: Selected region only · Units: mm · Changes exported 16-bit PNG & STL."
-        )
-        self.spin_flat_z.valueChanged.connect(lambda _v: self._on_live_setting_changed())
-        ef.addRow("Target Height:", self.spin_flat_z)
-
-        self.spin_flat_blend = _spin(0.0, 100.0, 0.0, 5.0, " %")
-        self.spin_flat_blend.setToolTip(
-            "How strongly (0–100%) to pull pixels toward Target Height. 0% = off; 100% = completely flat at Target Height.\n"
-            "Scope: Selected region only · Units: % · Changes exported 16-bit PNG & STL."
-        )
-        self.spin_flat_blend.valueChanged.connect(lambda _v: self._on_live_setting_changed())
-        ef.addRow("Pull to Target:", self.spin_flat_blend)
-
-        self.spin_dome = _spin(-4.0, 6.0, 0.0, 0.1, " mm")
-        self.spin_dome.setToolTip(
-            "Adds a smooth rounded convex pillow (+) or shallow dish (-) peaking at the center of the mask.\n"
-            "Example: +0.3 mm gives eyelids, eyeballs, or lips gentle organic fullness.\n"
-            "Scope: Selected region only · Units: mm · Changes exported 16-bit PNG & STL."
-        )
-        self.spin_dome.valueChanged.connect(lambda _v: self._on_live_setting_changed())
-        ef.addRow("Pillow / Dome:", self.spin_dome)
-
-        self.spin_smooth = _spin(0.0, 100.0, 0.0, 5.0, " %")
-        self.spin_smooth.setToolTip(
-            "Softens bumps, ridges, and dark-line creases inside the mask.\n"
-            "Scope: Selected region only · Units: % · Changes exported 16-bit PNG & STL."
-        )
-        self.spin_smooth.valueChanged.connect(lambda _v: self._on_live_setting_changed())
-        ef.addRow("Smoothness:", self.spin_smooth)
-
-        self.spin_strands = _spin(0.0, 0.80, 0.0, 0.05, " mm")
-        self.spin_strands.setToolTip(
-            "Optional shallow wavy carved hair ridges inside the mask (0.00 = off).\n"
-            "Scope: Selected region only · Units: mm · Changes exported 16-bit PNG & STL."
-        )
-        self.spin_strands.valueChanged.connect(lambda _v: self._on_live_setting_changed())
-        ef.addRow("Strand Texture:", self.spin_strands)
-
-        self.btn_apply_reg = QPushButton("✓ Apply Region Changes")
-        self.btn_apply_reg.setToolTip("Commit pending region position, size, and height edits onto the Undo stack (Enter).")
-        self.btn_apply_reg.setStyleSheet("background:#0f766e; color:white; font-weight:700; padding:5px; border-radius:4px;")
-        self.btn_apply_reg.clicked.connect(self._on_apply_region_edits)
-        ef.addRow(self.btn_apply_reg)
-        lay.addWidget(grp_ed)
-
-        # ---------------------------------------------------------------------
-        # 3. LOCAL SCULPT BRUSHES (Constrained to Selected Region & Locked Safe)
-        # ---------------------------------------------------------------------
-        grp_br = QGroupBox("3. Local Sculpt Brushes (Undoable)")
+        # Local Sculpt Brushes (inside Advanced)
+        grp_br = QGroupBox("Local Sculpt Brushes (Undoable)")
         bf = QFormLayout(grp_br)
         bf.setContentsMargins(8, 10, 8, 8)
         bf.setSpacing(4)
@@ -462,7 +651,7 @@ class ReliefRegionsPanel(QWidget):
         self.combo_brush_mode = QComboBox()
         self.combo_brush_mode.addItem("Off (Select / Edit Region)", "select")
         self.combo_brush_mode.addItem("Raise / Deposit (+mm)", "brush_raise")
-        self.combo_brush_mode.addItem("Lower / Remove (-mm)", "brush_lower")
+        self.combo_brush_mode.addItem("Lower / Remove (−mm)", "brush_lower")
         self.combo_brush_mode.addItem("Smooth Brush", "brush_smooth")
         self.combo_brush_mode.addItem("Smudge Brush (Push Clay)", "brush_smudge")
         self.combo_brush_mode.addItem("Flatten Brush", "brush_flatten")
@@ -483,15 +672,13 @@ class ReliefRegionsPanel(QWidget):
         btn_fine = QPushButton("Fine Detail Preset (3 mm Eyelids / Lips)")
         btn_fine.clicked.connect(self._apply_fine_detail_preset)
         bf.addRow(btn_fine)
-        lay.addWidget(grp_br)
+        adv_lay.addWidget(grp_br)
 
-        # ---------------------------------------------------------------------
-        # 4. LIVE VIEW, AI DEPTH, CARVABILITY & COMPONENT HANDOFF
-        # ---------------------------------------------------------------------
-        grp_view = QGroupBox("4. View, AI Depth && Handoff")
-        vl = QVBoxLayout(grp_view)
-        vl.setContentsMargins(8, 10, 8, 8)
-        vl.setSpacing(5)
+        # Engine / Carvability / Display Overlay controls (inside Advanced)
+        grp_eng = QGroupBox("Depth Engine, Cutter Check && Overlay")
+        el = QVBoxLayout(grp_eng)
+        el.setContentsMargins(8, 10, 8, 8)
+        el.setSpacing(5)
 
         eng_row = QHBoxLayout()
         eng_row.setSpacing(4)
@@ -501,62 +688,54 @@ class ReliefRegionsPanel(QWidget):
         self.combo_base_engine.addItem("AI Depth Anything V2 (16-bit)", "depth_anything_v2_onnx")
         self.combo_base_engine.currentIndexChanged.connect(self._on_base_engine_changed)
         eng_row.addWidget(self.combo_base_engine, 1)
-        vl.addLayout(eng_row)
+        el.addLayout(eng_row)
 
         carv_row = QHBoxLayout()
         carv_row.setSpacing(4)
         self.combo_ball_bit = QComboBox()
         for dia in (1.0, 1.5, 2.0, 3.0):
             self.combo_ball_bit.addItem(f"Ball {dia:.1f} mm", dia)
-        self.combo_ball_bit.setCurrentIndex(1)  # 1.5 mm default
+        self.combo_ball_bit.setCurrentIndex(1)
         self.combo_ball_bit.currentIndexChanged.connect(lambda _i: self.refresh_live_canvas())
         self.chk_ball_polish = QCheckBox("Cutter-Safe Polish")
-        self.chk_ball_polish.setToolTip(
-            "Smooths narrow crevices and interior walls steeper than 70° so the chosen ball-nose bit can carve cleanly.\n"
-            "Scope: Whole relief · Units: mm (cutter diameter) · Changes exported 16-bit PNG & STL."
-        )
+        self.chk_ball_polish.setToolTip("Softens narrow crevices and interior walls steeper than 70° so the ball-nose bit carves cleanly.")
         self.chk_ball_polish.toggled.connect(lambda _c: self.refresh_live_canvas())
         carv_row.addWidget(self.combo_ball_bit, 1)
         carv_row.addWidget(self.chk_ball_polish, 1)
-        vl.addLayout(carv_row)
+        el.addLayout(carv_row)
 
         ov_row = QHBoxLayout()
         ov_row.addWidget(QLabel("Source Overlay:"))
         self.slider_overlay = QSlider(Qt.Orientation.Horizontal)
         self.slider_overlay.setRange(0, 100)
         self.slider_overlay.setValue(30)
-        self.slider_overlay.setToolTip(
-            "Opacity (0–100%) of the approved color source over live clay in Src+Clay view.\n"
-            "Scope: Display only · Units: % · Does NOT change exported 16-bit PNG or STL."
-        )
+        self.slider_overlay.setToolTip("Opacity (0–100%) of the color source over live clay in Src+Clay view (display only).")
         self.slider_overlay.valueChanged.connect(self._on_overlay_changed)
         ov_row.addWidget(self.slider_overlay, 1)
-        vl.addLayout(ov_row)
+        el.addLayout(ov_row)
 
-        lt_row = QHBoxLayout()
-        lt_row.setSpacing(4)
-        self.combo_light = QComboBox()
-        self.combo_light.addItem("Left Raking Light", "left")
-        self.combo_light.addItem("Right Raking Light", "right")
-        self.combo_light.addItem("Top Light", "top")
-        self.combo_light.setToolTip("Virtual raking-light direction on clay.\nScope: Display only — does NOT change export.")
-        self.combo_light.currentIndexChanged.connect(lambda _i: self.refresh_live_canvas())
+        ex_row = QHBoxLayout()
+        ex_row.addWidget(QLabel("Preview Z Scale:"))
         self.combo_z_exag = QComboBox()
         self.combo_z_exag.addItem("1.0x True Export", 1.0)
         self.combo_z_exag.addItem("1.5x Display Only", 1.5)
         self.combo_z_exag.addItem("2.0x Display Only", 2.0)
-        self.combo_z_exag.setToolTip(
-            "Preview height exaggeration (1.0x = true physical carving height; 1.5x / 2.0x exaggerate shading to spot defects).\n"
-            "Scope: Display only · Does NOT change exported 16-bit PNG or STL."
-        )
+        self.combo_z_exag.setToolTip("Display-only shading exaggeration (1.0x = exact physical relief height).")
         self.combo_z_exag.currentIndexChanged.connect(lambda _i: self.refresh_live_canvas())
-        lt_row.addWidget(self.combo_light, 1)
-        lt_row.addWidget(self.combo_z_exag, 1)
-        vl.addLayout(lt_row)
+        ex_row.addWidget(self.combo_z_exag, 1)
+        el.addLayout(ex_row)
+        adv_lay.addWidget(grp_eng)
 
-        self.lbl_cursor_z = QLabel("Cursor: Move over relief for physical Z (mm)")
-        self.lbl_cursor_z.setStyleSheet("font-size: 10px; font-weight: 600; color: #0369a1;")
-        vl.addWidget(self.lbl_cursor_z)
+        self.advanced_container.hide()
+        lay.addWidget(self.advanced_container)
+
+        # ---------------------------------------------------------------------
+        # 4. INSPECT & EXPORT FOOTER
+        # ---------------------------------------------------------------------
+        grp_view = QGroupBox("3. Inspect && Export")
+        vl = QVBoxLayout(grp_view)
+        vl.setContentsMargins(8, 10, 8, 8)
+        vl.setSpacing(5)
 
         btn_live = QPushButton("Open Live Sculpt Canvas")
         btn_live.setStyleSheet("background:#0284c7; color:white; font-weight:700; padding:5px; border-radius:4px;")
@@ -591,10 +770,53 @@ class ReliefRegionsPanel(QWidget):
     # PERSISTENCE & SELECTION
     # =========================================================================
 
+    def _on_surface_source_changed(self) -> None:
+        self._base_cache.clear()
+        self._sculpt_delta_mm = None
+        self.refresh_live_canvas()
+
+    def _refresh_surface_source_options(self) -> None:
+        if not hasattr(self, "combo_surface_source"):
+            return
+        sess = self._get_session()
+        prev_data = self.combo_surface_source.currentData()
+        rm = (sess.doc.relief_model if (sess and sess.doc and isinstance(sess.doc.relief_model, dict)) else {}) or {}
+
+        has_asm_front = float(rm.get("assembled_front_max_z_mm", 0.0) or 0.0) > 0.05
+        has_asm_back = float(rm.get("assembled_back_max_z_mm", 0.0) or 0.0) > 0.05
+        asm_meta = rm.get("assembled_relief") if isinstance(rm.get("assembled_relief"), dict) else {}
+        if asm_meta.get("front_has_any") or float(asm_meta.get("front_max_z_mm", 0.0) or 0.0) > 0.05:
+            has_asm_front = True
+        if asm_meta.get("back_has_any") or float(asm_meta.get("back_max_z_mm", 0.0) or 0.0) > 0.05:
+            has_asm_back = True
+        for c in (rm.get("assembly_components") or []):
+            if isinstance(c, dict) and c.get("visible", True):
+                if str(c.get("face", "front")).lower() == "back":
+                    has_asm_back = True
+                else:
+                    has_asm_front = True
+
+        self.combo_surface_source.blockSignals(True)
+        self.combo_surface_source.clear()
+        self.combo_surface_source.addItem("Auto (Assembled 3D / Source)", "auto")
+        if has_asm_front:
+            self.combo_surface_source.addItem("Assembled 3D · Front", "assembled:front")
+        if has_asm_back:
+            self.combo_surface_source.addItem("Assembled 3D · Back", "assembled:back")
+        self.combo_surface_source.addItem("Source Photo (Front)", "photo:front")
+
+        saved_pref = str(rm.get("pro_depth_regions_source_pref") or prev_data or "auto")
+        idx = self.combo_surface_source.findData(saved_pref)
+        if idx < 0:
+            idx = 0
+        self.combo_surface_source.setCurrentIndex(idx)
+        self.combo_surface_source.blockSignals(False)
+
     def load_from_doc(self) -> None:
         self._pending_transform_backup = None
         self._pending_transform_reg_id = ""
         self._set_transform_pending_ui(False)
+        self._base_cache.clear()
         sess = self._get_session()
         if sess is None or sess.doc is None:
             self._regions = []
@@ -615,11 +837,14 @@ class ReliefRegionsPanel(QWidget):
             self.combo_base_engine.blockSignals(True)
             self.combo_base_engine.setCurrentIndex(bidx)
             self.combo_base_engine.blockSignals(False)
+        self._refresh_surface_source_options()
         self._refresh_list()
         if self._canvas is not None and self._canvas.isVisible():
             self.refresh_live_canvas()
 
     def save_to_doc(self) -> None:
+        from cnc_vector_studio.cam.pipeline_state import bump_revision
+
         sess = self._get_session()
         if sess is None or sess.doc is None:
             return
@@ -628,11 +853,57 @@ class ReliefRegionsPanel(QWidget):
         sess.doc.relief_model["pro_depth_regions"] = [r.to_dict() for r in self._regions]
         sess.doc.relief_model["pro_depth_section_uv"] = list(self._section_uv)
         sess.doc.relief_model["pro_depth_backend"] = str(self.combo_base_engine.currentData() or "offline_poisson")
+        if hasattr(self, "combo_surface_source"):
+            sess.doc.relief_model["pro_depth_regions_source_pref"] = str(
+                self.combo_surface_source.currentData() or "auto"
+            )
         enc = encode_sculpt_delta_b64(self._sculpt_delta_mm)
         if enc is not None:
             sess.doc.relief_model["pro_depth_sculpt_delta_b64"] = enc
         else:
             sess.doc.relief_model.pop("pro_depth_sculpt_delta_b64", None)
+        # Persist the resulting 16-bit relief heightmap into work_dir so save_project_archive bundles it inside .cncvector
+        if self._last_composed is not None and isinstance(self._last_composed.get("z_mm"), np.ndarray):
+            try:
+                z_mm = self._last_composed["z_mm"]
+                max_z = max(0.1, float(self._last_composed.get("max_z_mm", 4.0)))
+                active_face = str(self._last_composed.get("face", "front") or "front").lower()
+                src_mode = str(self._last_composed.get("source_mode", "photo") or "photo").lower()
+                coord_space = str(self._last_composed.get("coordinate_space", "artwork") or "artwork").lower()
+                flip_ax = str(self._last_composed.get("flip_axis", "x") or "x").lower()
+
+                u16 = np.round((np.clip(z_mm, 0.0, max_z) / max_z) * 65535.0).astype(np.uint16)
+                wdir = Path(
+                    getattr(sess, "work_dir", None)
+                    or getattr(sess, "workspace_dir", None)
+                    or (Path.home() / ".cnc_vector_studio_work")
+                )
+                ra_dir = wdir / "relief_assets"
+                ra_dir.mkdir(parents=True, exist_ok=True)
+                out16 = ra_dir / "pro_depth_result_16bit.png"
+                out16_face = ra_dir / f"pro_depth_result_{active_face}_16bit.png"
+                cv2.imwrite(str(out16), u16)
+                cv2.imwrite(str(out16_face), u16)
+                digest = hashlib.sha256(out16_face.read_bytes()).hexdigest()
+                meta = {
+                    "local_path": str(out16_face.resolve()),
+                    "archive_entry": f"relief_assets/pro_depth_result_{active_face}_16bit.png",
+                    "face": active_face,
+                    "source_mode": src_mode,
+                    "coordinate_space": coord_space,
+                    "flip_axis": flip_ax,
+                    "width_mm": round(float(self._last_composed.get("width_mm", 0.0)), 3),
+                    "height_mm": round(float(self._last_composed.get("height_mm", 0.0)), 3),
+                    "max_z_mm": round(max_z, 3),
+                    "shape": [int(u16.shape[0]), int(u16.shape[1])],
+                    "sha256": digest,
+                }
+                sess.doc.relief_model[f"pro_depth_result_16bit_{active_face}"] = dict(meta)
+                sess.doc.relief_model["pro_depth_result_16bit"] = dict(meta)
+                sess.doc.relief_model["pro_depth_regions_face"] = active_face
+            except Exception:
+                pass
+        bump_revision(sess.doc, "regions", invalidate_ops=True)
         sess.doc.is_dirty = True
         self.regions_changed.emit()
 
@@ -658,6 +929,17 @@ class ReliefRegionsPanel(QWidget):
         if self.list_regions.count() > 0:
             self.list_regions.setCurrentRow(max(0, min(cur, self.list_regions.count() - 1)))
             self._on_region_selected(self.list_regions.currentRow())
+        else:
+            self._syncing = True
+            try:
+                self.txt_reg_name.clear()
+                self.spin_action_mm.setValue(0.0)
+                self._apply_lock_ui_state(locked=True, visible=False)
+            finally:
+                self._syncing = False
+            if self._canvas is not None:
+                self._canvas.set_regions(self._regions, "", self._section_uv)
+            self._update_region_telemetry_card()
 
     def _on_region_selected(self, row: int) -> None:
         if not (0 <= row < len(self._regions)):
@@ -681,23 +963,242 @@ class ReliefRegionsPanel(QWidget):
             self.spin_dome.setValue(r.dome_height_mm)
             self.spin_smooth.setValue(r.smooth_strength * 100.0)
             self.spin_strands.setValue(r.hair_strands_mm)
+            self._sync_action_controls_for_region(r)
             self._sync_numeric_bounds_from_region(r)
             self._apply_lock_ui_state(r.locked, r.visible)
         finally:
             self._syncing = False
         if self._canvas is not None:
             self._canvas.set_regions(self._regions, r.region_id, self._section_uv)
+        self._update_region_telemetry_card()
+
+    def _sync_action_controls_for_region(self, r: ReliefRegionLayer) -> None:
+        amode = str(getattr(r, "action_mode", "raise_outward") or "raise_outward")
+        aidx = self.combo_action.findData(amode)
+        if aidx < 0:
+            aidx = 0
+            amode = "raise_outward"
+        self.combo_action.setCurrentIndex(aidx)
+        max_z = max(0.5, float(self._get_trial_depth() or 4.0))
+        self.spin_action_mm.setRange(0.0, max_z)
+
+        if amode == "raise_outward":
+            self.lbl_primary_param.setText("Raise outward by:")
+            self.lbl_primary_param.show()
+            self.spin_action_mm.show()
+            self.spin_action_mm.setValue(max(0.0, float(r.raise_lower_mm)))
+            self.lbl_secondary_param.hide()
+            self.spin_action_pct.hide()
+        elif amode == "recess_inward":
+            self.lbl_primary_param.setText("Recess inward by:")
+            self.lbl_primary_param.show()
+            self.spin_action_mm.show()
+            self.spin_action_mm.setValue(abs(float(r.raise_lower_mm)))
+            self.lbl_secondary_param.hide()
+            self.spin_action_pct.hide()
+        elif amode == "set_absolute":
+            self.lbl_primary_param.setText(f"Absolute Z (0–{max_z:.1f} mm):")
+            self.lbl_primary_param.show()
+            self.spin_action_mm.show()
+            self.spin_action_mm.setValue(float(np.clip(r.flatten_target_mm, 0.0, max_z)))
+            self.lbl_secondary_param.setText("Blend strength:")
+            self.lbl_secondary_param.show()
+            self.spin_action_pct.show()
+            self.spin_action_pct.setValue(float(r.flatten_blend * 100.0) if r.flatten_blend > 0.01 else 100.0)
+        elif amode == "smooth":
+            self.lbl_primary_param.hide()
+            self.spin_action_mm.hide()
+            self.lbl_secondary_param.setText("Smooth strength:")
+            self.lbl_secondary_param.show()
+            self.spin_action_pct.show()
+            self.spin_action_pct.setValue(float(r.smooth_strength * 100.0) if r.smooth_strength > 0.01 else 50.0)
+        elif amode == "flatten":
+            self.lbl_primary_param.setText("Level height (0=auto):")
+            self.lbl_primary_param.show()
+            self.spin_action_mm.show()
+            self.spin_action_mm.setValue(float(np.clip(r.flatten_target_mm, 0.0, max_z)))
+            self.lbl_secondary_param.setText("Flatten strength:")
+            self.lbl_secondary_param.show()
+            self.spin_action_pct.show()
+            self.spin_action_pct.setValue(float(r.flatten_blend * 100.0) if r.flatten_blend > 0.01 else 85.0)
+        else:
+            # restore_original or protect
+            self.lbl_primary_param.hide()
+            self.spin_action_mm.hide()
+            self.lbl_secondary_param.hide()
+            self.spin_action_pct.hide()
+
+    def _on_toggle_advanced(self, checked: bool) -> None:
+        self.advanced_container.setVisible(bool(checked))
+        arrow = "▾" if checked else "▸"
+        self.btn_toggle_advanced.setText(f"{arrow} Advanced Controls (Feather, Dome, Brushes, Nodes, AI Depth)")
+
+    def _on_draft_state_changed(self, is_unfinished: bool, mode: str, n_pts: int) -> None:
+        self.draft_banner_frame.setVisible(bool(is_unfinished))
+        if is_unfinished:
+            names = {"draw_new": "New Mask", "add_area": "Add to Mask (+)", "subtract": "Subtract Area (−)"}
+            can_finish = n_pts >= 3
+            self.lbl_draft_status.setText(
+                f"⚠ Unfinished {names.get(mode, 'Drawing')} ({n_pts} pts) — "
+                + ("click Finish (Enter) or Cancel (Esc)." if can_finish else f"click {3 - n_pts} more point(s) on canvas to finish, or Cancel.")
+            )
+            self.btn_finish_draw.setEnabled(can_finish)
+            self.btn_finish_draw.setText("✓ Finish Drawing" if can_finish else f"✓ Finish ({3 - n_pts} more pts)")
+
+    def _on_finish_drawing_btn(self) -> None:
+        if self._canvas is not None and hasattr(self._canvas, "finish_draft_polygon"):
+            self._canvas.finish_draft_polygon()
+
+    def _on_cancel_drawing_btn(self) -> None:
+        if self._canvas is not None and hasattr(self._canvas, "cancel_draft_polygon"):
+            self._canvas.cancel_draft_polygon()
+
+    def _start_wand_mode(self) -> None:
+        wmode = str(self.combo_wand_op.currentData() or "wand")
+        if wmode in ("wand_add", "wand_subtract"):
+            r = self._selected_region()
+            if r is None:
+                self.lbl_audit.setText("Select a region first before using Wand +Add / −Subtract.")
+                return
+            if r.locked:
+                self.lbl_audit.setText(f"Region '{r.name}' is PROTECTED/LOCKED — unlock it first.")
+                return
+        # Show source photo clearly so hairline, face, and halo are unmistakable while wand-clicking
+        if self._canvas is not None and self._canvas.view_mode in ("before_after", "orbit_3d"):
+            self.set_canvas_view_mode("overlay")
+        self.start_canvas_mode(wmode)
+
+    def simplify_selected_mask_boundary(self) -> bool:
+        r = self._selected_region()
+        if r is None or r.locked or len(r.polygon_uv) < 5:
+            return False
+        self._push_undo()
+        before_n = len(r.polygon_uv)
+        r.polygon_uv = simplify_and_smooth_polygon_uv(r.polygon_uv, smooth_passes=1, eps_uv=0.0035, max_points=36)
+        r.add_polygons_uv = [
+            simplify_and_smooth_polygon_uv(p, smooth_passes=1, eps_uv=0.0035, max_points=32)
+            for p in (r.add_polygons_uv or [])
+        ]
+        r.subtract_polygons_uv = [
+            simplify_and_smooth_polygon_uv(p, smooth_passes=1, eps_uv=0.0035, max_points=32)
+            for p in r.subtract_polygons_uv
+        ]
+        self.save_to_doc()
+        self.refresh_live_canvas()
+        self.lbl_audit.setText(f"Smoothed & simplified '{r.name}' boundary ({before_n} → {len(r.polygon_uv)} nodes).")
+        return True
+
+    def _show_side_profile_3d(self) -> None:
+        if self._canvas is not None:
+            self._canvas.orbit_yaw_deg = -24.0
+            self._canvas.orbit_pitch_deg = 14.0
+        self.set_canvas_view_mode("orbit_3d")
+
+    def _on_orbit_angles_changed(self, _yaw: float, _pitch: float) -> None:
+        self._refresh_orbit_pixmap_only()
+
+    def _refresh_orbit_pixmap_only(self) -> None:
+        if self._canvas is None or not self._last_composed:
+            return
+        comp = self._last_composed
+        exag = float(self.combo_z_exag.currentData() or 1.0)
+        lmode = str(self.combo_light.currentData() or "left")
+        orb = render_orbit_3d_clay_rgb(
+            comp["z_mm"],
+            comp["fg_mask"],
+            width_mm=comp["width_mm"],
+            height_mm=comp["height_mm"],
+            max_z_mm=comp["max_z_mm"],
+            yaw_deg=float(getattr(self._canvas, "orbit_yaw_deg", -30.0)),
+            pitch_deg=float(getattr(self._canvas, "orbit_pitch_deg", 36.0)),
+            light_mode=lmode,
+            viewer_z_exaggeration=exag,
+        )
+        self._canvas.set_orbit_image(orb)
+
+    def _on_action_mode_changed(self) -> None:
+        if self._syncing:
+            return
+        r = self._selected_region()
+        if r is None or not r.visible:
+            return
+        amode = str(self.combo_action.currentData() or "raise_outward")
+        if r.locked and amode != "protect":
+            self.lbl_audit.setText(f"'{r.name}' is protected/locked — uncheck Lock/Protect in Advanced or switch Action to unlock.")
+            return
+        self._begin_transform_if_needed(r)
+        r.action_mode = amode
+        if amode == "protect":
+            r.locked = True
+        elif r.locked:
+            r.locked = False
+        self._syncing = True
+        try:
+            self.chk_reg_lock.setChecked(r.locked)
+            self._sync_action_controls_for_region(r)
+        finally:
+            self._syncing = False
+        self._on_primary_action_value_changed()
+
+    def _on_primary_action_value_changed(self) -> None:
+        if self._syncing:
+            return
+        r = self._selected_region()
+        if r is None or not r.visible:
+            return
+        amode = str(self.combo_action.currentData() or "raise_outward")
+        if r.locked and amode != "protect":
+            return
+        self._begin_transform_if_needed(r)
+        r.action_mode = amode
+        val_mm = float(self.spin_action_mm.value())
+        val_pct = float(self.spin_action_pct.value()) / 100.0
+        if amode == "raise_outward":
+            r.raise_lower_mm = max(0.0, val_mm)
+            r.flatten_blend = 0.0
+        elif amode == "recess_inward":
+            r.raise_lower_mm = -abs(val_mm)
+            r.flatten_blend = 0.0
+        elif amode == "set_absolute":
+            r.flatten_target_mm = max(0.0, val_mm)
+            r.flatten_blend = max(0.05, val_pct)
+            r.raise_lower_mm = 0.0
+        elif amode == "smooth":
+            r.smooth_strength = max(0.05, val_pct)
+            r.raise_lower_mm = 0.0
+            r.flatten_blend = 0.0
+        elif amode == "flatten":
+            r.flatten_target_mm = max(0.0, val_mm)
+            r.flatten_blend = max(0.05, val_pct)
+            r.raise_lower_mm = 0.0
+        elif amode in ("restore_original", "protect"):
+            r.raise_lower_mm = 0.0
+            r.flatten_blend = 0.0
+        # Keep Advanced raw fields synced
+        self._syncing = True
+        try:
+            self.spin_raise.setValue(r.raise_lower_mm)
+            self.spin_flat_z.setValue(r.flatten_target_mm)
+            self.spin_flat_blend.setValue(r.flatten_blend * 100.0)
+            self.spin_smooth.setValue(r.smooth_strength * 100.0)
+        finally:
+            self._syncing = False
+        self._schedule_live_preview(immediate=True)
 
     def _apply_lock_ui_state(self, locked: bool, visible: bool = True) -> None:
         editable = (not locked) and bool(visible)
         for w in (
             self.txt_reg_name, self.combo_combine, self.spin_feather, self.spin_raise, self.spin_flat_z,
             self.spin_flat_blend, self.spin_dome, self.spin_smooth, self.spin_strands,
-            self.btn_apply_reg, self.btn_sub_reg,
+            self.spin_action_mm, self.spin_action_pct,
+            self.btn_add_reg, self.btn_sub_reg, self.btn_simplify_mask,
+            self.btn_quick_add_pt, self.btn_quick_del_pt,
             self.spin_pos_x, self.spin_pos_y, self.spin_size_w, self.spin_size_h,
             self.chk_keep_aspect, self.btn_add_vertex, self.btn_rem_vertex,
         ):
             w.setEnabled(editable)
+        self.combo_action.setEnabled(bool(visible))
+        self.btn_apply_reg.setEnabled(bool(visible))
 
     def _current_relief_wh_mm(self) -> tuple[float, float]:
         if self._last_composed is not None:
@@ -773,26 +1274,32 @@ class ReliefRegionsPanel(QWidget):
     # =========================================================================
 
     def set_canvas_view_mode(self, mode: str) -> None:
-        m = mode if mode in ("source", "clay", "overlay") else "overlay"
+        m = mode if mode in ("source", "clay", "overlay", "before_after", "orbit_3d") else "overlay"
         for btn, key in (
             (self.btn_view_source, "source"),
             (self.btn_view_clay, "clay"),
             (self.btn_view_overlay, "overlay"),
+            (self.btn_before_after, "before_after"),
+            (self.btn_view_orbit, "orbit_3d"),
         ):
             btn.blockSignals(True)
             btn.setChecked(key == m)
             btn.blockSignals(False)
         if self._canvas is not None:
+            self._canvas.set_before_mode_active(False)
             self._canvas.set_view_mode(m)
+        if m in ("before_after", "orbit_3d"):
+            self.refresh_live_canvas()
 
     def _on_show_mask_toggled(self, checked: bool) -> None:
         if self._canvas is not None:
             self._canvas.set_show_mask_outline(bool(checked))
 
     def _on_before_after_toggled(self, checked: bool) -> None:
-        if self._canvas is not None:
-            self._canvas.set_before_mode_active(bool(checked))
-        self.refresh_live_canvas()
+        if checked:
+            self.set_canvas_view_mode("before_after")
+        else:
+            self.set_canvas_view_mode("clay")
 
     def _schedule_live_preview(self, *, immediate: bool = False) -> None:
         self._preview_seq += 1
@@ -885,12 +1392,29 @@ class ReliefRegionsPanel(QWidget):
         self._restore_region_from_dict(reg, backup_dict)
         self.save_to_doc()
         self._push_undo()
-        # Now apply committed edit
+        # Now apply committed edit & refresh 16-bit result before saving to doc
         self._restore_region_from_dict(reg, new_dict)
-        self.save_to_doc()
         self._sync_numeric_bounds_from_region(reg)
         self.refresh_live_canvas()
-        self.lbl_audit.setText(f"Committed changes to '{reg.name}'.")
+        self.save_to_doc()
+        msg = f"✓ Accepted edit on '{reg.name}' (Cmd+Z to Undo)."
+        self.lbl_audit.setText(msg)
+        self._show_confirm_toast(msg, kind="apply")
+
+    def _show_confirm_toast(self, message: str, *, kind: str = "apply") -> None:
+        if not hasattr(self, "lbl_confirm_banner"):
+            return
+        if kind == "cancel":
+            style = "font-size: 10px; font-weight: 700; color: #92400e; background: #fef3c7; border: 1px solid #f59e0b; border-radius: 4px; padding: 4px 6px;"
+        else:
+            style = "font-size: 10px; font-weight: 700; color: #166534; background: #dcfce7; border: 1px solid #22c55e; border-radius: 4px; padding: 4px 6px;"
+        self.lbl_confirm_banner.setStyleSheet(style)
+        self.lbl_confirm_banner.setText(message)
+        self.lbl_confirm_banner.show()
+        self._confirm_timer.start(4000)
+        win = self.window()
+        if win is not None and hasattr(win, "statusBar") and win.statusBar() is not None:
+            win.statusBar().showMessage(message, 5000)
 
     def cancel_pending_transform(self) -> None:
         if self._pending_transform_backup is None:
@@ -903,7 +1427,9 @@ class ReliefRegionsPanel(QWidget):
         if reg is not None:
             self._restore_region_from_dict(reg, backup_dict)
             self._on_region_selected(self.list_regions.currentRow())
-            self.lbl_audit.setText(f"Cancelled edits on '{reg.name}' — previous geometry restored.")
+            msg = f"✕ Cancelled edits on '{reg.name}' — reverted to previous state."
+            self.lbl_audit.setText(msg)
+            self._show_confirm_toast(msg, kind="cancel")
         self.refresh_live_canvas()
 
     def _on_numeric_transform_changed(self, which: str) -> None:
@@ -966,7 +1492,8 @@ class ReliefRegionsPanel(QWidget):
         self._sync_numeric_bounds_from_region(reg)
         if self._canvas is not None:
             self._canvas.set_regions(self._regions, reg.region_id, self._section_uv)
-        self.lbl_audit.setText(f"Added vertex to '{reg.name}' ({len(reg.polygon_uv)} pts) — press Apply or Enter.")
+        self._schedule_live_preview(immediate=True)
+        self.lbl_audit.setText(f"Inserted node into '{reg.name}' ({len(reg.polygon_uv)} pts) — drag to shape, Accept (Enter) to keep.")
 
     def _on_canvas_vertex_removed(self, region_id: str, vidx: int) -> None:
         reg = next((r for r in self._regions if r.region_id == region_id), None)
@@ -979,7 +1506,8 @@ class ReliefRegionsPanel(QWidget):
         self._sync_numeric_bounds_from_region(reg)
         if self._canvas is not None:
             self._canvas.set_regions(self._regions, reg.region_id, self._section_uv)
-        self.lbl_audit.setText(f"Removed vertex from '{reg.name}' ({len(reg.polygon_uv)} pts) — press Apply or Enter.")
+        self._schedule_live_preview(immediate=True)
+        self.lbl_audit.setText(f"Deleted node from '{reg.name}' ({len(reg.polygon_uv)} pts) — Accept (Enter) to keep.")
 
     def _on_add_vertex_btn(self) -> None:
         r = self._selected_region()
@@ -1150,21 +1678,34 @@ class ReliefRegionsPanel(QWidget):
         if comp is None or comp.get("orig_rgb") is None:
             self.lbl_audit.setText("Magic Wand needs a loaded relief source image.")
             return
+        tol = float(self.slider_wand_thresh.value()) if hasattr(self, "slider_wand_thresh") else 26.0
         poly = magic_wand_polygon_from_rgb(
             comp["orig_rgb"],
             u,
             v,
             fg_mask=comp.get("fg_mask"),
-            tolerance=28.0,
+            tolerance=tol,
+            smooth_boundary=True,
         )
         if len(poly) < 3:
-            self.lbl_audit.setText("Magic Wand: clicked outside artwork or region too small. Try clicking directly on a colored area.")
+            self.lbl_audit.setText("Wand: clicked outside artwork or region too small. Adjust Threshold or click directly on the hair/feature.")
             return
-        reg = self.add_region_from_polygon_uv(poly, f"Wand Region {len(self._regions) + 1}")
+        cur_mode = self._canvas.mode if self._canvas is not None else "wand"
+        if cur_mode == "wand_add":
+            if self.add_polygon_to_selected(poly):
+                self.lbl_audit.setText(f"Wand added area ({len(poly)} nodes, threshold {tol:.0f}) to selected mask.")
+                self.refresh_live_canvas()
+            return
+        if cur_mode == "wand_subtract":
+            if self.subtract_polygon_from_selected(poly):
+                self.lbl_audit.setText(f"Wand subtracted area ({len(poly)} nodes, threshold {tol:.0f}) from selected mask.")
+                self.refresh_live_canvas()
+            return
+        reg = self.add_region_from_polygon_uv(poly, f"Wand Area {len(self._regions) + 1}")
         if self._canvas is not None:
             self._canvas.set_mode("select")
         self.refresh_live_canvas()
-        self.lbl_audit.setText(f"Magic Wand created '{reg.name}' ({len(poly)} editable points).")
+        self.lbl_audit.setText(f"Wand created '{reg.name}' ({len(poly)} smooth nodes, threshold {tol:.0f}). Choose an action on the right.")
 
     def build_context_menu(self, hit_info: dict[str, Any]) -> QMenu:
         """Build context-aware Right-Click menu for Vertex, Edge, Region, or Empty Canvas."""
@@ -1244,19 +1785,22 @@ class ReliefRegionsPanel(QWidget):
     def start_canvas_mode(self, mode: str) -> None:
         if self._pending_transform_backup is not None and mode != "select":
             self.apply_pending_transform()
-        if mode == "subtract":
+        if mode in ("subtract", "add_area", "wand_add", "wand_subtract"):
             r = self._selected_region()
             if r is None:
-                self.lbl_audit.setText("Select a region first before using Subtract Area.")
+                self.lbl_audit.setText("Select a region first before adding to or subtracting from its mask.")
                 return
             if r.locked:
-                self.lbl_audit.setText(f"Region '{r.name}' is LOCKED — unlock it before editing.")
+                self.lbl_audit.setText(f"Region '{r.name}' is PROTECTED/LOCKED — unlock it before editing.")
                 return
             if not r.visible:
                 self.lbl_audit.setText(f"Region '{r.name}' is HIDDEN — show it before editing.")
                 return
         if mode == "select":
             self._on_canvas_mode_reset()
+        elif self._canvas is not None and self._canvas.view_mode in ("before_after", "orbit_3d"):
+            # Return from clean clay comparison to source+clay overlay so hairline/face/halo are clearly visible while selecting
+            self.set_canvas_view_mode("overlay")
         self.open_live_sculpt_canvas()
         if self._canvas is not None:
             self._canvas.set_mode(mode)
@@ -1292,13 +1836,18 @@ class ReliefRegionsPanel(QWidget):
         if len(poly_uv) < 3:
             self.lbl_audit.setText("Drawing cancelled: need at least 3 points to form a closed region.")
             return
+        clean_poly = simplify_and_smooth_polygon_uv(poly_uv, smooth_passes=1, eps_uv=0.003, max_points=42) if len(poly_uv) > 8 else poly_uv
         if mode == "subtract":
-            if self.subtract_polygon_from_selected(poly_uv):
-                self.lbl_audit.setText("Subtracted area from selected region.")
+            if self.subtract_polygon_from_selected(clean_poly):
+                self.lbl_audit.setText(f"Subtracted area ({len(clean_poly)} nodes) from selected mask.")
+                self.refresh_live_canvas()
+        elif mode == "add_area":
+            if self.add_polygon_to_selected(clean_poly):
+                self.lbl_audit.setText(f"Added area ({len(clean_poly)} nodes) to selected mask.")
                 self.refresh_live_canvas()
         else:
-            reg = self.add_region_from_polygon_uv(poly_uv)
-            self.lbl_audit.setText(f"Created region '{reg.name}' ({len(poly_uv)} points).")
+            reg = self.add_region_from_polygon_uv(clean_poly)
+            self.lbl_audit.setText(f"Created region '{reg.name}' ({len(clean_poly)} smooth nodes). Choose an action on the right.")
             self.refresh_live_canvas()
 
     def _on_canvas_mode_reset(self) -> None:
@@ -1394,6 +1943,17 @@ class ReliefRegionsPanel(QWidget):
         self.list_regions.setCurrentRow(len(self._regions) - 1)
         return reg
 
+    def add_polygon_to_selected(self, poly_uv: list[list[float]]) -> bool:
+        r = self._selected_region()
+        if r is None or r.locked:
+            return False
+        self._push_undo()
+        if not isinstance(getattr(r, "add_polygons_uv", None), list):
+            r.add_polygons_uv = []
+        r.add_polygons_uv.append(poly_uv)
+        self.save_to_doc()
+        return True
+
     def subtract_polygon_from_selected(self, poly_uv: list[list[float]]) -> bool:
         r = self._selected_region()
         if r is None or r.locked:
@@ -1405,19 +1965,23 @@ class ReliefRegionsPanel(QWidget):
 
     def _on_apply_region_edits(self) -> None:
         r = self._selected_region()
-        if r is None or r.locked:
+        if r is None:
             return
         if self._pending_transform_backup is not None and self._pending_transform_reg_id == r.region_id:
             r.name = self.txt_reg_name.text().strip() or r.name
             r.protect_adjacent = self.chk_reg_protect.isChecked()
+            r.action_mode = str(self.combo_action.currentData() or r.action_mode)
             self.apply_pending_transform()
             self._refresh_list()
+            return
+        if r.locked and str(self.combo_action.currentData() or "") != "protect":
             return
         self._push_undo()
         r.name = self.txt_reg_name.text().strip() or r.name
         r.visible = self.chk_reg_vis.isChecked()
+        r.action_mode = str(self.combo_action.currentData() or r.action_mode)
         r.combine_mode = str(self.combo_combine.currentData() or "blend")
-        r.locked = self.chk_reg_lock.isChecked()
+        r.locked = self.chk_reg_lock.isChecked() or (r.action_mode == "protect")
         r.protect_adjacent = self.chk_reg_protect.isChecked()
         r.feather_mm = float(self.spin_feather.value())
         r.raise_lower_mm = float(self.spin_raise.value())
@@ -1426,9 +1990,9 @@ class ReliefRegionsPanel(QWidget):
         r.dome_height_mm = float(self.spin_dome.value())
         r.smooth_strength = float(self.spin_smooth.value()) / 100.0
         r.hair_strands_mm = float(self.spin_strands.value())
+        self.refresh_live_canvas()
         self.save_to_doc()
         self._refresh_list()
-        self.refresh_live_canvas()
 
     def _reorder_selected(self, delta: int) -> None:
         row = self.list_regions.currentRow()
@@ -1461,10 +2025,43 @@ class ReliefRegionsPanel(QWidget):
         self.save_to_doc()
         self.refresh_live_canvas()
 
+    def _resolve_active_surface(self, doc: Any) -> tuple[str, str]:
+        """Resolve `(source_mode, face)` -> `('assembled' | 'photo', 'front' | 'back')`."""
+        pref = str(self.combo_surface_source.currentData() or "auto") if hasattr(self, "combo_surface_source") else "auto"
+        rm = doc.relief_model if isinstance(getattr(doc, "relief_model", None), dict) else {}
+        asm_meta = rm.get("assembled_relief") if isinstance(rm.get("assembled_relief"), dict) else {}
+        comps = [c for c in (rm.get("assembly_components") or []) if isinstance(c, dict) and c.get("visible", True)]
+        has_f = bool(asm_meta.get("front_has_any")) or float(rm.get("assembled_front_max_z_mm", 0.0) or 0.0) > 0.05 or any(str(c.get("face", "front")).lower() != "back" for c in comps)
+        has_b = bool(asm_meta.get("back_has_any")) or float(rm.get("assembled_back_max_z_mm", 0.0) or 0.0) > 0.05 or any(str(c.get("face", "front")).lower() == "back" for c in comps)
+
+        if pref == "assembled:front" and has_f:
+            return "assembled", "front"
+        if pref == "assembled:back" and has_b:
+            return "assembled", "back"
+        if pref == "photo:front":
+            return "photo", "front"
+        saved_face = str(rm.get("pro_depth_regions_face") or "").lower()
+        if saved_face == "back" and has_b:
+            return "assembled", "back"
+        if saved_face == "front" and has_f:
+            return "assembled", "front"
+        if has_b and not has_f:
+            return "assembled", "back"
+        if has_f:
+            return "assembled", "front"
+        if has_b:
+            return "assembled", "back"
+        return "photo", "front"
+
     def compute_composited_relief(self) -> dict[str, Any] | None:
         sess = self._get_session()
         if sess is None or sess.doc is None:
             return None
+        from cnc_vector_studio.cam.pipeline_state import ensure_pipeline_revisions
+        from cnc_vector_studio.relief.component_assembly import (
+            ReliefComponentItem,
+            compose_assembly_for_doc,
+        )
         from cnc_vector_studio.relief.pro_depth_studio import (
             ProDepthParams,
             check_onnx_backend_status,
@@ -1473,64 +2070,167 @@ class ReliefRegionsPanel(QWidget):
         )
 
         trial_z = max(0.5, float(self._get_trial_depth() or 4.0))
-        orig_rgb = sess._load_pro_depth_face_rgb("front")
-        rso = (sess.doc.relief_model or {}).get("relief_source_only") if isinstance(sess.doc.relief_model, dict) else {}
-        w_mm = float((rso or {}).get("placed_width_mm") or sess.doc.physical_width_mm)
-        h_mm = float((rso or {}).get("placed_height_mm") or sess.doc.physical_height_mm)
+        src_mode, active_face = self._resolve_active_surface(sess.doc)
+        rm = sess.doc.relief_model if isinstance(sess.doc.relief_model, dict) else {}
+        revs = ensure_pipeline_revisions(sess.doc)
+        flip_ax = str(
+            (rm.get("two_sided_setup") or {}).get("flip_axis", "x")
+            if isinstance(rm.get("two_sided_setup"), dict)
+            else "x"
+        ).lower()
+        coord_space = "artwork"
 
-        req_backend = str(self.combo_base_engine.currentData() or "offline_poisson")
-        if req_backend == "depth_anything_v2_onnx" and not check_onnx_backend_status().get("model_ready"):
-            req_backend = "offline_poisson"
+        if src_mode == "assembled":
+            asm_rev = int(revs.get("assembly_rev", 1))
+            ckey = ("assembled", active_face, asm_rev, flip_ax, round(trial_z, 2))
+            if self._base_cache.get("key") != ckey:
+                items = [
+                    ReliefComponentItem.from_dict(c)
+                    for c in (rm.get("assembly_components") or [])
+                    if isinstance(c, dict)
+                ]
+                cw = float(getattr(sess.doc, "physical_width_mm", 400.0) or 400.0)
+                ch = float(getattr(sess.doc, "physical_height_mm", 400.0) or 400.0)
+                base_z_mm = None
+                fg_mask = None
 
-        ckey = (orig_rgb.shape, round(trial_z, 2), round(w_mm, 1), round(h_mm, 1), req_backend)
-        if self._base_cache.get("key") != ckey:
-            fg_mask = compute_foreground_mask_from_rgba(orig_rgb)
-            params = ProDepthParams(
-                face="front",
-                backend=req_backend,
-                relief_depth_mm=trial_z,
-                fine_detail=0.20,
-                smoothing=0.38,
-            )
-            base_comp = compute_base_depth_components(orig_rgb, backend=req_backend)
-            shaped = shape_depth_map_realtime(base_comp, params, w_mm, h_mm)
-            base_z_mm = (shaped["depth_u16"].astype(np.float32) / 65535.0) * trial_z
-            self._base_cache = {
-                "key": ckey,
-                "base_z_mm": base_z_mm,
-                "fg_mask": fg_mask,
-                "used_backend": str(base_comp.get("used_backend", req_backend)),
-            }
+                # Prefer live composition so mask & cut openings match vector contours cleanly
+                if items:
+                    asm = compose_assembly_for_doc(sess.doc, items, grid_max_dim=680, flip_axis=flip_ax)
+                    cw = float(asm.get("canvas_w_mm") or cw)
+                    ch = float(asm.get("canvas_h_mm") or ch)
+                    base_z_mm = np.asarray(
+                        asm["back_z_mm"] if active_face == "back" else asm["front_z_mm"],
+                        dtype=np.float32,
+                    )
+                    fg_mask = np.asarray(
+                        asm["back_body_mask"] if active_face == "back" else asm["body_mask"],
+                        dtype=bool,
+                    )
+                else:
+                    asm_meta = rm.get("assembled_relief") if isinstance(rm.get("assembled_relief"), dict) else {}
+                    lp_key = "back_local_path" if active_face == "back" else "front_local_path"
+                    mx_key = "back_max_z_mm" if active_face == "back" else "front_max_z_mm"
+                    lp = str(asm_meta.get(lp_key, "") or "").strip()
+                    mx = float(asm_meta.get(mx_key, 0.0) or 0.0)
+                    if lp and mx > 1e-4 and Path(lp).is_file():
+                        img_u16 = cv2.imread(lp, cv2.IMREAD_UNCHANGED)
+                        if img_u16 is not None and img_u16.ndim >= 2:
+                            if img_u16.ndim == 3:
+                                img_u16 = img_u16[:, :, 0]
+                            cw = float(asm_meta.get("canvas_w_mm") or cw)
+                            ch = float(asm_meta.get("canvas_h_mm") or ch)
+                            base_z_mm = (img_u16.astype(np.float32) / 65535.0) * mx
+                            fg_mask = base_z_mm > 1e-3
+
+                if base_z_mm is None:
+                    src_mode = "photo"
+                else:
+                    asm_max = float(np.max(base_z_mm)) if base_z_mm.size else trial_z
+                    eff_max = max(trial_z, asm_max, 0.5)
+                    # Render warm clay RGBA preview image from assembled surface so 2D / Source / Before-After match!
+                    gy, gx = np.gradient(base_z_mm.astype(np.float32))
+                    norm = np.sqrt(gx * gx + gy * gy + 1.0)
+                    shade = np.clip((-gx * 0.48 - gy * 0.52 + 0.71) / norm, 0.25, 1.0)
+                    rgba = np.zeros((base_z_mm.shape[0], base_z_mm.shape[1], 4), dtype=np.uint8)
+                    rgba[fg_mask, 0] = np.clip(shade[fg_mask] * 218.0, 0, 255).astype(np.uint8)
+                    rgba[fg_mask, 1] = np.clip(shade[fg_mask] * 172.0, 0, 255).astype(np.uint8)
+                    rgba[fg_mask, 2] = np.clip(shade[fg_mask] * 124.0, 0, 255).astype(np.uint8)
+                    rgba[fg_mask, 3] = 255
+                    self._base_cache = {
+                        "key": ckey,
+                        "base_z_mm": base_z_mm,
+                        "fg_mask": fg_mask,
+                        "orig_rgb": rgba,
+                        "w_mm": cw,
+                        "h_mm": ch,
+                        "max_z_mm": eff_max,
+                        "used_backend": "assembled_3d",
+                    }
+
+        if src_mode == "photo":
+            req_backend = str(self.combo_base_engine.currentData() or "offline_poisson")
+            if req_backend == "depth_anything_v2_onnx" and not check_onnx_backend_status().get("model_ready"):
+                req_backend = "offline_poisson"
+            orig_rgb = sess._load_pro_depth_face_rgb("front")
+            rso = (sess.doc.relief_model or {}).get("relief_source_only") if isinstance(sess.doc.relief_model, dict) else {}
+            w_mm = float((rso or {}).get("placed_width_mm") or sess.doc.physical_width_mm)
+            h_mm = float((rso or {}).get("placed_height_mm") or sess.doc.physical_height_mm)
+            ckey = ("photo", orig_rgb.shape, round(trial_z, 2), round(w_mm, 1), round(h_mm, 1), req_backend)
+            if self._base_cache.get("key") != ckey:
+                fg_mask = compute_foreground_mask_from_rgba(orig_rgb)
+                params = ProDepthParams(
+                    face="front",
+                    backend=req_backend,
+                    relief_depth_mm=trial_z,
+                    fine_detail=0.20,
+                    smoothing=0.38,
+                )
+                base_comp = compute_base_depth_components(orig_rgb, backend=req_backend)
+                shaped = shape_depth_map_realtime(base_comp, params, w_mm, h_mm)
+                base_z_mm = (shaped["depth_u16"].astype(np.float32) / 65535.0) * trial_z
+                self._base_cache = {
+                    "key": ckey,
+                    "base_z_mm": base_z_mm,
+                    "fg_mask": fg_mask,
+                    "orig_rgb": orig_rgb,
+                    "w_mm": w_mm,
+                    "h_mm": h_mm,
+                    "max_z_mm": trial_z,
+                    "used_backend": str(base_comp.get("used_backend", req_backend)),
+                }
+        else:
+            coord_space = "canvas"
+            req_backend = "assembled_3d"
 
         base_z_mm = self._base_cache["base_z_mm"]
         fg_mask = self._base_cache["fg_mask"]
+        orig_rgb = self._base_cache["orig_rgb"]
+        w_mm = float(self._base_cache["w_mm"])
+        h_mm = float(self._base_cache["h_mm"])
+        eff_max_z = float(self._base_cache.get("max_z_mm", trial_z))
+        if hasattr(self, "lbl_surface_banner"):
+            if src_mode == "assembled":
+                self.lbl_surface_banner.setText(
+                    f"Editing Assembled 3D · {active_face.upper()} (Rev A{revs.get('assembly_rev', 1)}) · {w_mm:.0f}×{h_mm:.0f} mm"
+                )
+            else:
+                self.lbl_surface_banner.setText(f"Editing Master Source Image (FRONT) · {w_mm:.0f}×{h_mm:.0f} mm")
         if self._sculpt_delta_mm is None:
             payload = getattr(self, "_sculpt_delta_payload", None)
             self._sculpt_delta_mm = decode_sculpt_delta_b64(payload, base_z_mm.shape[:2])
 
-        # Support live Before / After toggle without altering saved regions
-        active_regions = self._regions
-        if getattr(self, "btn_before_after", None) is not None and self.btn_before_after.isChecked():
-            sel_r = self._selected_region()
-            if sel_r is not None:
-                active_regions = []
-                for r in self._regions:
-                    if r.region_id == sel_r.region_id:
-                        if self._pending_transform_backup is not None and self._pending_transform_reg_id == r.region_id:
-                            active_regions.append(ReliefRegionLayer.from_dict(copy.deepcopy(self._pending_transform_backup)))
-                        else:
-                            rc = ReliefRegionLayer.from_dict(copy.deepcopy(r.to_dict()))
-                            rc.visible = False
-                            active_regions.append(rc)
-                    else:
-                        active_regions.append(r)
+        # Compute BEFORE state (selected region off, or pre-edit backup if transform pending) for clean Before|After & live Z delta!
+        sel_r = self._selected_region()
+        before_regions: list[ReliefRegionLayer] = []
+        for r in self._regions:
+            if sel_r is not None and r.region_id == sel_r.region_id:
+                if self._pending_transform_backup is not None and self._pending_transform_reg_id == r.region_id:
+                    before_regions.append(ReliefRegionLayer.from_dict(copy.deepcopy(self._pending_transform_backup)))
+                else:
+                    rc = ReliefRegionLayer.from_dict(copy.deepcopy(r.to_dict()))
+                    rc.visible = False
+                    before_regions.append(rc)
+            else:
+                before_regions.append(r)
 
-        comp = compose_region_relief_mm(
+        comp_before = compose_region_relief_mm(
             base_z_mm,
-            active_regions,
+            before_regions,
             width_mm=w_mm,
             height_mm=h_mm,
-            max_z_mm=trial_z,
+            max_z_mm=eff_max_z,
+            fg_mask=fg_mask,
+            orig_rgb=orig_rgb,
+            calm_dark_seams=True,
+            sculpt_delta_mm=self._sculpt_delta_mm,
+        )
+        comp = compose_region_relief_mm(
+            base_z_mm,
+            self._regions,
+            width_mm=w_mm,
+            height_mm=h_mm,
+            max_z_mm=eff_max_z,
             fg_mask=fg_mask,
             orig_rgb=orig_rgb,
             calm_dark_seams=True,
@@ -1547,19 +2247,91 @@ class ReliefRegionsPanel(QWidget):
         )
         if apply_polish:
             comp["z_mm"] = carv["z_polished_mm"]
+
+        stock_t = float(getattr(sess.doc, "stock_thickness_mm", 25.0) or 25.0)
+        sel_mask = comp["region_masks"].get(sel_r.region_id) if sel_r is not None else None
+        telemetry = compute_region_z_telemetry(
+            comp_before["z_mm"],
+            comp["z_mm"],
+            comp["fg_mask"],
+            sel_mask,
+            max_z_mm=eff_max_z,
+            stock_thickness_mm=stock_t,
+        )
+
+        comp["z_before_mm"] = comp_before["z_mm"]
+        comp["telemetry"] = telemetry
+        comp["stock_thickness_mm"] = stock_t
         comp["ball_nose"] = {k: v for k, v in carv.items() if not isinstance(v, np.ndarray)}
         comp["used_backend"] = self._base_cache.get("used_backend", req_backend)
         comp["width_mm"] = w_mm
         comp["height_mm"] = h_mm
-        comp["max_z_mm"] = trial_z
+        comp["max_z_mm"] = eff_max_z
         comp["orig_rgb"] = orig_rgb
+        comp["face"] = active_face
+        comp["source_mode"] = src_mode
+        comp["coordinate_space"] = coord_space
+        comp["flip_axis"] = flip_ax
         self._last_composed = comp
-        eng_tag = "AI-16bit" if comp["used_backend"] == "depth_anything_v2_onnx" else "Poisson"
+        self._update_region_telemetry_card()
+
+        eng_tag = "Assembled-3D" if src_mode == "assembled" else ("AI-16bit" if comp["used_backend"] == "depth_anything_v2_onnx" else "Poisson")
+        warn_parts = list(comp.get("limit_warnings") or [])
+        if not comp["audit"]["passed"]:
+            warn_parts.append(comp["audit"]["summary"])
+        warn_txt = " | ".join(warn_parts) if warn_parts else comp["audit"]["summary"]
         self.lbl_audit.setText(
             f"[{eng_tag}] Ball {ball_dia:.1f}mm: {carv['uncarvable_crevice_pct']:.1f}% tight crevices "
-            f"(max {carv['max_lost_detail_mm']:.2f}mm) | {comp['audit']['summary']}"
+            f"(max {carv['max_lost_detail_mm']:.2f}mm) | {warn_txt}"
         )
         return comp
+
+    def _update_region_telemetry_card(self) -> None:
+        if not hasattr(self, "lbl_action_explain"):
+            return
+        comp = self._last_composed
+        if not comp:
+            self.lbl_action_explain.setText("Select or create an area with Wand or Draw to preview its physical Z change.")
+            return
+        tel = comp.get("telemetry") or {}
+        r = self._selected_region()
+        lines: list[str] = []
+        if r is not None and tel.get("has_region"):
+            amode = str(getattr(r, "action_mode", "raise_outward") or "raise_outward")
+            if amode == "protect" or r.locked:
+                lines.append(f"<b>🛡 Protected:</b> '{r.name}' is locked against edits from nearby regions.")
+            elif amode == "restore_original":
+                lines.append(f"<b>↺ Restore Original:</b> {tel['direction_label']}")
+            else:
+                lines.append(f"<b>Effect:</b> {tel['direction_label']}")
+                # Explicit warning if Set Absolute Height pulls opposite to raising
+                if amode == "set_absolute" and tel["delta_mean_mm"] < -0.02:
+                    lines.append(
+                        f"<span style='color:#b45309;'><b>Note:</b> Target {r.flatten_target_mm:.2f} mm is LOWER than the current average ({tel['before_mean_mm']:.2f} mm) — this recesses the area.</span>"
+                    )
+            lines.append(
+                f"<b>Selected Area Z:</b> Current {tel['before_mean_mm']:.2f} mm ({tel['before_min_mm']:.2f}–{tel['before_max_mm']:.2f}) "
+                f"→ Proposed <b>{tel['after_mean_mm']:.2f} mm</b> ({tel['after_min_mm']:.2f}–{tel['after_max_mm']:.2f}) · "
+                f"Δ <b>{tel['delta_mean_mm']:+.2f} mm</b>"
+            )
+            lines.append(
+                f"<b>Relief Range:</b> {tel['relief_min_mm']:.2f}–{tel['relief_max_mm']:.2f} mm (Limit {tel['max_z_limit_mm']:.2f} mm) · "
+                f"<b>Remaining Wood:</b> ≥ {tel['region_min_remaining_wood_mm']:.2f} mm (Stock {tel['stock_thickness_mm']:.1f} mm)"
+            )
+        else:
+            lines.append(
+                f"<b>Whole Relief:</b> {tel.get('relief_min_mm', 0.0):.2f}–{tel.get('relief_max_mm', 0.0):.2f} mm "
+                f"(Limit {tel.get('max_z_limit_mm', 4.0):.2f} mm) · "
+                f"<b>Min Remaining Wood:</b> {tel.get('min_remaining_wood_mm', 21.0):.2f} mm"
+            )
+        # Explicitly report 4 mm limit clipping, steep walls, or isolated pits
+        alerts: list[str] = list(comp.get("limit_warnings") or [])
+        aud = comp.get("audit") or {}
+        if not aud.get("passed", True):
+            alerts.extend(aud.get("warnings") or [])
+        if alerts:
+            lines.append(f"<span style='color:#b91c1c;'><b>⚠ Limit / Surface Check:</b> {' · '.join(alerts)}</span>")
+        self.lbl_action_explain.setText("<br>".join(lines))
 
     def refresh_live_canvas(self) -> None:
         comp = self.compute_composited_relief()
@@ -1582,20 +2354,42 @@ class ReliefRegionsPanel(QWidget):
             max_z_mm=comp["max_z_mm"],
             viewer_z_exag=exag,
         )
+        if self._canvas.view_mode == "before_after" and comp.get("z_before_mm") is not None:
+            ba_rgb = render_before_after_clay_rgb(
+                comp["z_before_mm"],
+                comp["z_mm"],
+                comp["fg_mask"],
+                width_mm=comp["width_mm"],
+                light_mode=lmode,
+                viewer_z_exaggeration=exag,
+            )
+            self._canvas.set_before_after_image(ba_rgb)
+        elif self._canvas.view_mode == "orbit_3d":
+            self._refresh_orbit_pixmap_only()
         sel = self._selected_region()
         self._canvas.set_regions(self._regions, sel.region_id if sel else "", self._section_uv)
 
     def update_cursor_height_uv(self, u: float, v: float) -> None:
         if not self._last_composed:
             return
-        z_mm = self._last_composed["z_mm"]
-        h, w = z_mm.shape
+        z_after = self._last_composed["z_mm"]
+        z_before = self._last_composed.get("z_before_mm")
+        max_z = float(self._last_composed.get("max_z_mm", 4.0))
+        stock_t = float(self._last_composed.get("stock_thickness_mm", 25.0))
+        h, w = z_after.shape
         ix = max(0, min(w - 1, int(round(u * (w - 1)))))
         iy = max(0, min(h - 1, int(round(v * (h - 1)))))
-        zv = float(z_mm[iy, ix])
+        za = float(z_after[iy, ix])
+        zb = float(z_before[iy, ix]) if isinstance(z_before, np.ndarray) and z_before.shape == z_after.shape else za
+        dz = za - zb
+        rem_wood = stock_t - (max_z - za)
         xm = u * float(self._last_composed["width_mm"])
         ym = (1.0 - v) * float(self._last_composed["height_mm"])
-        txt = f"X {xm:.1f}, Y {ym:.1f} mm | Physical Z: {zv:.2f} mm"
+        tel = self._last_composed.get("telemetry") or {}
+        txt = (
+            f"X {xm:.1f}, Y {ym:.1f} mm | Cur Z: {zb:.2f} → Prop Z: {za:.2f} mm (Δ {dz:+.2f}) | "
+            f"Relief: {tel.get('relief_min_mm', 0.0):.2f}–{tel.get('relief_max_mm', max_z):.2f} mm | Rem Wood: {rem_wood:.2f} mm"
+        )
         self.lbl_cursor_z.setText(f"Cursor: {txt}")
         if self._canvas is not None:
             self._canvas.set_cursor_z_text(txt)

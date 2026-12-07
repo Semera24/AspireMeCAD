@@ -163,6 +163,8 @@ class WorkspaceRedesignController:
         self.toolpath_preview_panel.create_3d_component_requested.connect(self._on_create_3d_component_from_preview)
         if hasattr(w, "relief_clay_view") and hasattr(w.relief_clay_view, "toolpath_sim_double_clicked"):
             w.relief_clay_view.toolpath_sim_double_clicked.connect(self.toolpath_preview_panel.remove_waste_at_uv)
+        if hasattr(w, "relief_clay_view") and hasattr(w.relief_clay_view, "toolpath_sim_hovered"):
+            w.relief_clay_view.toolpath_sim_hovered.connect(self.toolpath_preview_panel.probe_at_uv)
 
         # Register Interactive Sculpt Canvas + Non-Destructive Relief Regions Editor Panel!
         def _get_trial_depth_mm() -> float:
@@ -208,9 +210,21 @@ class WorkspaceRedesignController:
                 w.vector_view.calibrate_2pt_picked.connect(self._on_calibrate_2pt_picked)
             if hasattr(w.vector_view, "interactive_tabs_changed"):
                 w.vector_view.interactive_tabs_changed.connect(self._on_interactive_tabs_changed)
-        self.relief_regions_panel.regions_changed.connect(
-            lambda: w._update_window_title() if hasattr(w, "_update_window_title") else None
-        )
+        def _on_source_pipeline_updated() -> None:
+            if hasattr(w, "_update_window_title"):
+                w._update_window_title()
+            if hasattr(self, "toolpaths_studio_panel") and hasattr(self.toolpaths_studio_panel, "_refresh_ops_list"):
+                self.toolpaths_studio_panel._refresh_ops_list()
+            if hasattr(self, "toolpath_preview_panel"):
+                self.toolpath_preview_panel.refresh(emit_blank_if_empty=False)
+
+        self.relief_regions_panel.regions_changed.connect(_on_source_pipeline_updated)
+        if hasattr(self, "toolpaths_studio_panel"):
+            self.toolpaths_studio_panel.toolpaths_changed.connect(
+                lambda: self.toolpath_preview_panel.refresh(emit_blank_if_empty=False)
+                if hasattr(self, "toolpath_preview_panel")
+                else None
+            )
         if hasattr(w, "combo_sidebar_section"):
             w.combo_sidebar_section.currentTextChanged.connect(self._on_inspector_section_changed)
 
@@ -226,8 +240,11 @@ class WorkspaceRedesignController:
             parent=w,
         )
         self.component_assembly_panel.show_assembly_canvas_requested.connect(self._show_assembly_canvas)
+        self.component_assembly_panel.assembly_changed.connect(_on_source_pipeline_updated)
         self.component_assembly_panel.assembly_changed.connect(
-            lambda: w._update_window_title() if hasattr(w, "_update_window_title") else None
+            lambda: self.relief_regions_panel._refresh_surface_source_options()
+            if hasattr(self, "relief_regions_panel") and hasattr(self.relief_regions_panel, "_refresh_surface_source_options")
+            else None
         )
         self.component_assembly_panel.vector_boundary_created.connect(self._on_3d_vector_boundary_created)
 
@@ -728,6 +745,29 @@ class WorkspaceRedesignController:
         from PySide6.QtWidgets import QSplitter
 
         w = self.win
+        # If user is currently in 3D Assembly, toggling 2D View / 3D View switches between flat layout and interactive 3D Orbit without losing Assembly!
+        cur_sec = w.combo_sidebar_section.currentText() if hasattr(w, "combo_sidebar_section") else ""
+        if (self._active_view_mode == "assembly" or cur_sec == "3D Assembly") and mode in ("2d", "3d"):
+            is_3d = (mode == "3d")
+            self._show_assembly_canvas()
+            for btn, chk in (
+                (w.btn_studio_2d, not is_3d),
+                (w.btn_studio_3d, is_3d),
+                (self.btn_studio_split, False),
+                (self.btn_studio_split_v, False),
+            ):
+                btn.blockSignals(True)
+                btn.setChecked(chk)
+                btn.blockSignals(False)
+            if hasattr(self, "component_assembly_panel"):
+                cap = self.component_assembly_panel
+                if hasattr(cap, "btn_view_orbit"):
+                    cap.btn_view_orbit.blockSignals(True)
+                    cap.btn_view_orbit.setChecked(is_3d)
+                    cap.btn_view_orbit.blockSignals(False)
+                cap._toggle_orbit_3d(is_3d)
+            return
+
         if mode in ("split", "split_v"):
             self._active_view_mode = mode
             is_vert = (mode == "split_v")

@@ -777,6 +777,287 @@ def _evaluate_portrait_slot_status(
     return status, warns
 
 
+def _resample_canvas_heightmap_to_cad_grid(
+    arr_canvas_mm: np.ndarray,
+    *,
+    canvas_w_mm: float,
+    canvas_h_mm: float,
+    x_cad_1d: np.ndarray,
+    y_cad_1d: np.ndarray,
+    min_x_c: float,
+    max_y_c: float,
+    ox: float,
+    oy: float,
+    flip_axis: str = "",
+) -> np.ndarray:
+    """
+    Resample a top-down canvas-space heightmap `arr_canvas_mm` into `(len(y_cad_1d), len(x_cad_1d))`
+    Y-up Front-aligned CAD grid coordinates. If `flip_axis` is `'x'` or `'y'` (for a Back-view map),
+    align it back into Front CAD coordinates first.
+    """
+    src = np.asarray(arr_canvas_mm, dtype=np.float32)
+    if src.ndim != 2 or src.size < 4:
+        return np.zeros((len(y_cad_1d), len(x_cad_1d)), dtype=np.float32)
+
+    fa = str(flip_axis or "").strip().lower()
+    if fa.startswith("x"):
+        src = np.fliplr(src)
+    elif fa.startswith("y"):
+        src = np.flipud(src)
+
+    ah, aw = src.shape
+    cw = max(1e-3, float(canvas_w_mm))
+    ch = max(1e-3, float(canvas_h_mm))
+    cad_x = (x_cad_1d - ox) + min_x_c
+    cad_y = max_y_c - (y_cad_1d - oy)
+    map_x = np.broadcast_to((cad_x / cw) * max(1, aw - 1), (len(y_cad_1d), len(x_cad_1d))).astype(np.float32)
+    map_y = np.broadcast_to(((cad_y / ch) * max(1, ah - 1))[:, None], (len(y_cad_1d), len(x_cad_1d))).astype(np.float32)
+    out = cv2.remap(
+        src,
+        map_x,
+        map_y,
+        interpolation=cv2.INTER_LINEAR,
+        borderMode=cv2.BORDER_CONSTANT,
+        borderValue=0.0,
+    )
+    return np.maximum(0.0, out).astype(np.float32)
+
+
+def _resample_artwork_heightmap_to_cad_grid(
+    arr_art_mm: np.ndarray,
+    *,
+    part_w_mm: float,
+    part_h_mm: float,
+    x_cad_1d: np.ndarray,
+    y_cad_1d: np.ndarray,
+    ox: float,
+    oy: float,
+) -> np.ndarray:
+    """Resample an artwork-bounds top-down heightmap (`u in [0..part_w], v in [0..part_h]`) to CAD grid."""
+    src = np.asarray(arr_art_mm, dtype=np.float32)
+    if src.ndim != 2 or src.size < 4:
+        return np.zeros((len(y_cad_1d), len(x_cad_1d)), dtype=np.float32)
+    ah, aw = src.shape
+    pw = max(1e-3, float(part_w_mm))
+    ph = max(1e-3, float(part_h_mm))
+    gx = x_cad_1d - ox
+    gy = ph - (y_cad_1d - oy)
+    map_x = np.broadcast_to((gx / pw) * max(1, aw - 1), (len(y_cad_1d), len(x_cad_1d))).astype(np.float32)
+    map_y = np.broadcast_to(((gy / ph) * max(1, ah - 1))[:, None], (len(y_cad_1d), len(x_cad_1d))).astype(np.float32)
+    out = cv2.remap(
+        src,
+        map_x,
+        map_y,
+        interpolation=cv2.INTER_LINEAR,
+        borderMode=cv2.BORDER_CONSTANT,
+        borderValue=0.0,
+    )
+    return np.maximum(0.0, out).astype(np.float32)
+
+
+def _load_authoritative_surfaces_for_eval(
+    doc: VectorDocument,
+    x_cad_1d: np.ndarray,
+    y_cad_1d: np.ndarray,
+    min_x_c: float,
+    max_y_c: float,
+    part_w_mm: float,
+    part_h_mm: float,
+    ox: float,
+    oy: float,
+    flip_axis: str,
+) -> tuple[np.ndarray, np.ndarray, float, float]:
+    """
+    Load authoritative Front & Back heightmaps from `doc.relief_model`:
+    1) Baked 16-bit `assembled_relief` (when up to date on disk), or live fallback from `assembly_components`
+    2) Relief Regions saved 16-bit results (`pro_depth_result_16bit_front`, `pro_depth_result_16bit_back`, or legacy `pro_depth_result_16bit`)
+    Returns `(front_z_cad, back_z_cad_aligned, front_max_z, back_max_z)`.
+    """
+    ny, nx = len(y_cad_1d), len(x_cad_1d)
+    front_out = np.zeros((ny, nx), dtype=np.float32)
+    back_out = np.zeros((ny, nx), dtype=np.float32)
+    front_max = 0.0
+    back_max = 0.0
+
+    rm = getattr(doc, "relief_model", None)
+    if not isinstance(rm, dict):
+        return front_out, back_out, 0.0, 0.0
+
+    asm_meta = rm.get("assembled_relief") if isinstance(rm.get("assembled_relief"), dict) else {}
+    asm_comps = list(rm.get("assembly_components", []) or [])
+    loaded_baked_front = False
+    loaded_baked_back = False
+
+    if asm_meta and bool(asm_meta.get("baked", True)):
+        cw = float(asm_meta.get("canvas_w_mm") or getattr(doc, "physical_width_mm", part_w_mm) or part_w_mm)
+        ch = float(asm_meta.get("canvas_h_mm") or getattr(doc, "physical_height_mm", part_h_mm) or part_h_mm)
+        fa = str(asm_meta.get("flip_axis") or flip_axis or "x").lower()
+
+        f_lp = str(asm_meta.get("front_local_path", "") or "").strip()
+        f_max = float(asm_meta.get("front_max_z_mm", 0.0) or 0.0)
+        if f_lp and f_max > 1e-4 and Path(f_lp).is_file():
+            img_u16 = cv2.imread(f_lp, cv2.IMREAD_UNCHANGED)
+            if img_u16 is not None and img_u16.ndim >= 2:
+                if img_u16.ndim == 3:
+                    img_u16 = img_u16[:, :, 0]
+                denom = 65535.0 if img_u16.dtype == np.uint16 else 255.0
+                f_mm = (img_u16.astype(np.float32) / denom) * f_max
+                front_out = _resample_canvas_heightmap_to_cad_grid(
+                    f_mm,
+                    canvas_w_mm=cw,
+                    canvas_h_mm=ch,
+                    x_cad_1d=x_cad_1d,
+                    y_cad_1d=y_cad_1d,
+                    min_x_c=min_x_c,
+                    max_y_c=max_y_c,
+                    ox=ox,
+                    oy=oy,
+                    flip_axis="",
+                )
+                front_max = max(front_max, f_max)
+                loaded_baked_front = True
+
+        b_lp = str(asm_meta.get("back_local_path", "") or "").strip()
+        b_max = float(asm_meta.get("back_max_z_mm", 0.0) or 0.0)
+        if b_lp and b_max > 1e-4 and Path(b_lp).is_file():
+            img_u16 = cv2.imread(b_lp, cv2.IMREAD_UNCHANGED)
+            if img_u16 is not None and img_u16.ndim >= 2:
+                if img_u16.ndim == 3:
+                    img_u16 = img_u16[:, :, 0]
+                denom = 65535.0 if img_u16.dtype == np.uint16 else 255.0
+                b_mm = (img_u16.astype(np.float32) / denom) * b_max
+                back_out = _resample_canvas_heightmap_to_cad_grid(
+                    b_mm,
+                    canvas_w_mm=cw,
+                    canvas_h_mm=ch,
+                    x_cad_1d=x_cad_1d,
+                    y_cad_1d=y_cad_1d,
+                    min_x_c=min_x_c,
+                    max_y_c=max_y_c,
+                    ox=ox,
+                    oy=oy,
+                    flip_axis=fa,
+                )
+                back_max = max(back_max, b_max)
+                loaded_baked_back = True
+
+    # Fallback: compose live from `assembly_components` if unbaked or missing PNG assets
+    if asm_comps and not (loaded_baked_front and loaded_baked_back):
+        from cnc_vector_studio.relief.component_assembly import (
+            ReliefComponentItem,
+            compose_assembly_for_doc,
+        )
+
+        items = [ReliefComponentItem.from_dict(c) for c in asm_comps if isinstance(c, dict)]
+        has_visible_f = any(c.visible and str(c.face or "front").lower() != "back" for c in items)
+        has_visible_b = any(c.visible and str(c.face or "front").lower() == "back" for c in items)
+        need_f = has_visible_f and not loaded_baked_front
+        need_b = has_visible_b and not loaded_baked_back
+        if need_f or need_b:
+            asm_res = compose_assembly_for_doc(
+                doc,
+                items,
+                grid_max_dim=max(240, min(520, max(nx, ny))),
+                flip_axis=flip_axis or "x",
+            )
+            cw = float(asm_res.get("canvas_w_mm") or getattr(doc, "physical_width_mm", part_w_mm) or part_w_mm)
+            ch = float(asm_res.get("canvas_h_mm") or getattr(doc, "physical_height_mm", part_h_mm) or part_h_mm)
+            fa = str(asm_res.get("flip_axis") or flip_axis or "x").lower()
+            if need_f and asm_res.get("front_has_any"):
+                f_arr = np.asarray(asm_res["front_z_mm"], dtype=np.float32)
+                front_out = _resample_canvas_heightmap_to_cad_grid(
+                    f_arr,
+                    canvas_w_mm=cw,
+                    canvas_h_mm=ch,
+                    x_cad_1d=x_cad_1d,
+                    y_cad_1d=y_cad_1d,
+                    min_x_c=min_x_c,
+                    max_y_c=max_y_c,
+                    ox=ox,
+                    oy=oy,
+                    flip_axis="",
+                )
+                front_max = max(front_max, float(asm_res.get("front_max_z_mm", 0.0) or 0.0))
+            if need_b and asm_res.get("back_has_any"):
+                b_arr = np.asarray(asm_res["back_z_mm"], dtype=np.float32)
+                back_out = _resample_canvas_heightmap_to_cad_grid(
+                    b_arr,
+                    canvas_w_mm=cw,
+                    canvas_h_mm=ch,
+                    x_cad_1d=x_cad_1d,
+                    y_cad_1d=y_cad_1d,
+                    min_x_c=min_x_c,
+                    max_y_c=max_y_c,
+                    ox=ox,
+                    oy=oy,
+                    flip_axis=fa,
+                )
+                back_max = max(back_max, float(asm_res.get("back_max_z_mm", 0.0) or 0.0))
+
+    # Overlay / apply Relief Regions 16-bit saved heightmaps when present
+    for rk in ("pro_depth_result_16bit_front", "pro_depth_result_16bit_back", "pro_depth_result_16bit"):
+        res16 = rm.get(rk)
+        if not isinstance(res16, dict):
+            continue
+        lp = str(res16.get("local_path", "") or "").strip()
+        rmax = float(res16.get("max_z_mm", 0.0) or 0.0)
+        if not lp or rmax <= 1e-4 or not Path(lp).is_file():
+            continue
+        rface = str(res16.get("face") or ("back" if rk.endswith("_back") else "front")).lower()
+        # Avoid applying legacy key twice if face-specific keys also exist
+        if rk == "pro_depth_result_16bit" and isinstance(rm.get(f"pro_depth_result_16bit_{rface}"), dict):
+            continue
+        img_u16 = cv2.imread(lp, cv2.IMREAD_UNCHANGED)
+        if img_u16 is None or img_u16.ndim < 2:
+            continue
+        if img_u16.ndim == 3:
+            img_u16 = img_u16[:, :, 0]
+        denom = 65535.0 if img_u16.dtype == np.uint16 else 255.0
+        r_mm = (img_u16.astype(np.float32) / denom) * rmax
+
+        coord_space = str(res16.get("coordinate_space", "artwork") or "artwork").lower()
+        rfa = str(res16.get("flip_axis") or flip_axis or "x").lower() if rface == "back" else ""
+        if coord_space == "canvas":
+            cw = float(res16.get("width_mm") or getattr(doc, "physical_width_mm", part_w_mm) or part_w_mm)
+            ch = float(res16.get("height_mm") or getattr(doc, "physical_height_mm", part_h_mm) or part_h_mm)
+            reg_cad = _resample_canvas_heightmap_to_cad_grid(
+                r_mm,
+                canvas_w_mm=cw,
+                canvas_h_mm=ch,
+                x_cad_1d=x_cad_1d,
+                y_cad_1d=y_cad_1d,
+                min_x_c=min_x_c,
+                max_y_c=max_y_c,
+                ox=ox,
+                oy=oy,
+                flip_axis=rfa,
+            )
+        else:
+            if rfa.startswith("x"):
+                r_mm = np.fliplr(r_mm)
+            elif rfa.startswith("y"):
+                r_mm = np.flipud(r_mm)
+            reg_cad = _resample_artwork_heightmap_to_cad_grid(
+                r_mm,
+                part_w_mm=part_w_mm,
+                part_h_mm=part_h_mm,
+                x_cad_1d=x_cad_1d,
+                y_cad_1d=y_cad_1d,
+                ox=ox,
+                oy=oy,
+            )
+
+        supersedes = str(res16.get("source_mode", "") or "").lower() == "assembled"
+        if rface == "back":
+            back_out = reg_cad if supersedes else np.maximum(back_out, reg_cad)
+            back_max = rmax if supersedes else max(back_max, rmax)
+        else:
+            front_out = reg_cad if supersedes else np.maximum(front_out, reg_cad)
+            front_max = rmax if supersedes else max(front_max, rmax)
+
+    return front_out, back_out, float(front_max), float(back_max)
+
+
 def evaluate_relief_model(
     doc: VectorDocument,
     spec: ReliefModelSpec | None = None,
@@ -888,13 +1169,35 @@ def evaluate_relief_model(
 
     front_rec = max(0.0, float(active_spec.front_field_recess_mm))
     back_rec = max(0.0, float(active_spec.back_field_recess_mm))
-    front_field_z = oz + stock_th - front_rec
-    back_field_z = oz + back_rec
-    finished_field_th = max(0.2, front_field_z - back_field_z)
 
     front_delta = np.zeros((ny, nx), dtype=np.float32)
     back_delta = np.zeros((ny, nx), dtype=np.float32)
     feature_detail_mask = np.zeros((ny, nx), dtype=bool)
+
+    asm_front_z, asm_back_z_aligned, asm_front_max, asm_back_max = _load_authoritative_surfaces_for_eval(
+        doc,
+        x_cad_1d,
+        y_cad_1d,
+        min_x_c,
+        max_y_c,
+        part_w_mm,
+        part_h_mm,
+        ox,
+        oy,
+        active_spec.flip_axis,
+    )
+    if asm_front_max > 1e-4:
+        front_delta = np.where(wood_mask, asm_front_z, 0.0).astype(np.float32)
+        feature_detail_mask |= wood_mask & (asm_front_z > 0.05)
+        front_rec = max(front_rec, asm_front_max)
+    if asm_back_max > 1e-4:
+        back_delta = np.where(wood_mask, asm_back_z_aligned, 0.0).astype(np.float32)
+        feature_detail_mask |= wood_mask & (asm_back_z_aligned > 0.05)
+        back_rec = max(back_rec, asm_back_max)
+
+    front_field_z = oz + stock_th - front_rec
+    back_field_z = oz + back_rec
+    finished_field_th = max(0.2, front_field_z - back_field_z)
     warnings: list[dict[str, Any]] = []
 
     # Respect 3D Component Level visibility for preview ONLY (never silently remove from machining when respect_level_visibility=False!)

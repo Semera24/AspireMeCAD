@@ -925,3 +925,120 @@ def slice_relief_into_z_layers(
         cv2.imwrite(str(p), sl_u16)
         written.append(p)
     return written
+
+
+def compose_assembly_for_doc(
+    doc: Any,
+    components: list[ReliefComponentItem] | None = None,
+    *,
+    grid_max_dim: int = 560,
+    flip_axis: str | None = None,
+) -> dict[str, Any]:
+    """Convenience helper to rasterize `doc` geometry masks and compose Front/Back assembly."""
+    rm = getattr(doc, "relief_model", None)
+    if not isinstance(rm, dict):
+        rm = {}
+    if components is None:
+        raw = rm.get("assembly_components") or []
+        components = [ReliefComponentItem.from_dict(c) for c in raw if isinstance(c, dict)]
+
+    cw = max(10.0, float(getattr(doc, "physical_width_mm", 0.0) or getattr(doc, "stock_width_mm", 400.0) or 400.0))
+    ch = max(10.0, float(getattr(doc, "physical_height_mm", 0.0) or getattr(doc, "stock_height_mm", 400.0) or 400.0))
+    sth = max(1.0, float(getattr(doc, "stock_thickness_mm", 25.0) or 25.0))
+    ts = rm.get("two_sided_setup") if isinstance(rm.get("two_sided_setup"), dict) else {}
+    fa = str(flip_axis or ts.get("flip_axis") or rm.get("flip_axis") or "x").lower()
+
+    if cw >= ch:
+        grid_w = max(120, int(grid_max_dim))
+        grid_h = max(80, int(round(grid_w * (ch / cw))))
+    else:
+        grid_h = max(120, int(grid_max_dim))
+        grid_w = max(80, int(round(grid_h * (cw / ch))))
+
+    masks = rasterize_project_geometry_masks(doc, grid_w, grid_h)
+    return compose_two_sided_assembly(
+        components,
+        canvas_w_mm=cw,
+        canvas_h_mm=ch,
+        stock_thickness_mm=sth,
+        stock_is_provisional=bool(ts.get("stock_is_provisional", False)),
+        flip_axis=fa,
+        has_vector_boundary=bool(masks.get("has_vector_boundary", False)),
+        openings_count=int(masks.get("openings_count", 0) or 0),
+        body_mask=masks.get("body_mask"),
+        holes_mask=masks.get("holes_mask"),
+        grid_w=grid_w,
+        grid_h=grid_h,
+    )
+
+
+def persist_assembled_relief_to_doc(
+    doc: Any,
+    work_dir: str | Path | None,
+    asm: dict[str, Any],
+) -> dict[str, Any]:
+    """
+    Save lossless 16-bit Front & Back assembled heightmaps + metadata into `doc.relief_model['assembled_relief']`,
+    bump `assembly_rev`, and mark dependent 3D CAM operations stale.
+    """
+    import hashlib
+    from cnc_vector_studio.cam.pipeline_state import bump_revision
+
+    if not isinstance(getattr(doc, "relief_model", None), dict):
+        doc.relief_model = {}
+
+    wdir = Path(work_dir) if work_dir else (Path.home() / ".cnc_vector_studio_work")
+    ra_dir = wdir / "relief_assets"
+    ra_dir.mkdir(parents=True, exist_ok=True)
+
+    front_z = np.asarray(asm.get("front_z_mm"), dtype=np.float32) if asm.get("front_z_mm") is not None else None
+    back_z = np.asarray(asm.get("back_z_mm"), dtype=np.float32) if asm.get("back_z_mm") is not None else None
+    front_max = max(0.0, float(asm.get("front_max_z_mm", 0.0) or 0.0))
+    back_max = max(0.0, float(asm.get("back_max_z_mm", 0.0) or 0.0))
+
+    meta: dict[str, Any] = {
+        "baked": True,
+        "canvas_w_mm": round(float(asm.get("canvas_w_mm", 0.0) or 0.0), 3),
+        "canvas_h_mm": round(float(asm.get("canvas_h_mm", 0.0) or 0.0), 3),
+        "stock_thickness_mm": round(float(asm.get("stock_thickness_mm", 25.0) or 25.0), 3),
+        "flip_axis": str(asm.get("flip_axis", "x") or "x").lower(),
+        "front_has_any": bool(asm.get("front_has_any", False)) and front_max > 1e-4,
+        "back_has_any": bool(asm.get("back_has_any", False)) and back_max > 1e-4,
+        "front_max_z_mm": round(front_max, 4),
+        "back_max_z_mm": round(back_max, 4),
+        "min_remaining_wood_mm": round(float(asm.get("min_remaining_wood_mm", 0.0) or 0.0), 4),
+        "body_bounds_mm": list(asm.get("body_bounds_mm", []) or []),
+        "front_local_path": "",
+        "front_archive_entry": "",
+        "front_sha256": "",
+        "front_shape": [],
+        "back_local_path": "",
+        "back_archive_entry": "",
+        "back_sha256": "",
+        "back_shape": [],
+    }
+
+    for face_k, arr, zmax, lp_k, arc_k, sha_k, shp_k in (
+        ("front", front_z, front_max, "front_local_path", "front_archive_entry", "front_sha256", "front_shape"),
+        ("back", back_z, back_max, "back_local_path", "back_archive_entry", "back_sha256", "back_shape"),
+    ):
+        if arr is not None and arr.ndim == 2 and zmax > 1e-4:
+            u16 = np.round((np.clip(arr, 0.0, zmax) / zmax) * 65535.0).astype(np.uint16)
+            out_png = ra_dir / f"assembled_{face_k}_16bit.png"
+            cv2.imwrite(str(out_png), u16)
+            meta[lp_k] = str(out_png.resolve())
+            meta[arc_k] = f"relief_assets/assembled_{face_k}_16bit.png"
+            meta[sha_k] = hashlib.sha256(out_png.read_bytes()).hexdigest()
+            meta[shp_k] = [int(u16.shape[0]), int(u16.shape[1])]
+
+    revs = bump_revision(doc, "assembly", invalidate_ops=True)
+    meta["assembly_rev"] = int(revs["assembly_rev"])
+
+    doc.relief_model["assembled_front_max_z_mm"] = round(front_max, 4)
+    doc.relief_model["assembled_back_max_z_mm"] = round(back_max, 4)
+    doc.relief_model["assembled_min_remaining_wood_mm"] = round(
+        float(asm.get("min_remaining_wood_mm", 0.0) or 0.0), 4
+    )
+    doc.relief_model["assembled_relief"] = meta
+    doc.is_dirty = True
+    return meta

@@ -104,6 +104,35 @@ def save_project_archive(
                         arc_entry = f"relief_assets/{cid_safe}_{fname_safe}"
                         zf.write(ap_path, arcname=arc_entry)
                         comp_d["archive_asset_entry"] = arc_entry
+            # Also bundle the resulting 16-bit relief heightmap(s) from Relief Regions if present
+            for rk, default_arc in (
+                ("pro_depth_result_16bit", "relief_assets/pro_depth_result_16bit.png"),
+                ("pro_depth_result_16bit_front", "relief_assets/pro_depth_result_front_16bit.png"),
+                ("pro_depth_result_16bit_back", "relief_assets/pro_depth_result_back_16bit.png"),
+            ):
+                res16 = rm_copy.get(rk) if isinstance(rm_copy, dict) else None
+                if isinstance(res16, dict):
+                    lp_str = str(res16.get("local_path", "") or "").strip()
+                    if lp_str:
+                        lp_path = Path(lp_str).expanduser()
+                        if lp_path.exists() and lp_path.is_file():
+                            zf.write(lp_path, arcname=default_arc)
+                            res16["archive_entry"] = default_arc
+
+            # Bundle authoritative assembled Front & Back 16-bit heightmaps if present
+            asm_meta = rm_copy.get("assembled_relief") if isinstance(rm_copy, dict) else None
+            if isinstance(asm_meta, dict):
+                for face_k, lp_key, arc_key in (
+                    ("front", "front_local_path", "front_archive_entry"),
+                    ("back", "back_local_path", "back_archive_entry"),
+                ):
+                    lp_str = str(asm_meta.get(lp_key, "") or "").strip()
+                    if lp_str:
+                        lp_path = Path(lp_str).expanduser()
+                        if lp_path.exists() and lp_path.is_file():
+                            arc_name = f"relief_assets/assembled_{face_k}_16bit.png"
+                            zf.write(lp_path, arcname=arc_name)
+                            asm_meta[arc_key] = arc_name
             manifest["relief_model"] = rm_copy
 
             zf.writestr("manifest.json", json.dumps(manifest, indent=2))
@@ -173,6 +202,28 @@ def load_project_archive(archive_path: Path, work_dir: Path) -> tuple[VectorDocu
                         ext_file = relief_assets_dir / Path(arc_entry).name
                         ext_file.write_bytes(zf.read(arc_entry))
                         comp_d["asset_path"] = str(ext_file.resolve())
+            for rk in ("pro_depth_result_16bit", "pro_depth_result_16bit_front", "pro_depth_result_16bit_back"):
+                res16_load = relief_model_dict.get(rk)
+                if isinstance(res16_load, dict):
+                    arc16 = str(res16_load.get("archive_entry", "") or "").strip()
+                    if arc16 and arc16 in names_set and arc16.startswith("relief_assets/"):
+                        relief_assets_dir.mkdir(parents=True, exist_ok=True)
+                        ext16 = relief_assets_dir / Path(arc16).name
+                        ext16.write_bytes(zf.read(arc16))
+                        res16_load["local_path"] = str(ext16.resolve())
+
+            asm_load = relief_model_dict.get("assembled_relief")
+            if isinstance(asm_load, dict):
+                for lp_key, arc_key in (
+                    ("front_local_path", "front_archive_entry"),
+                    ("back_local_path", "back_archive_entry"),
+                ):
+                    arc_name = str(asm_load.get(arc_key, "") or "").strip()
+                    if arc_name and arc_name in names_set and arc_name.startswith("relief_assets/"):
+                        relief_assets_dir.mkdir(parents=True, exist_ok=True)
+                        ext_asm = relief_assets_dir / Path(arc_name).name
+                        ext_asm.write_bytes(zf.read(arc_name))
+                        asm_load[lp_key] = str(ext_asm.resolve())
 
             layers = [LayerRecord(**ly) for ly in manifest.get("layers", [])]
             if not layers:

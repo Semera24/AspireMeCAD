@@ -426,7 +426,10 @@ class CAMOperationSpec:
     array_gap_x_mm: float = 10.0
     array_gap_y_mm: float = 10.0
     merge_by_part: bool = False
-    status: str = "pending"       # "pending" | "calculated" | "sim_pass" | "sim_issues" | "needs_recalc"
+    visible: bool = True          # Independent of `enabled`: controls Simulate/Preview visibility
+    status: str = "pending"       # "pending" | "calculated" | "sim_pass" | "sim_issues" | "stale" | "needs_recalc" | "blocked"
+    calculated_rev: str = ""      # Pipeline revision signature when this op was last calculated
+    blocked_reason: str = ""      # Non-empty explanation if 0-cut or missing geometry/relief
     est_time_min: float = 0.0
     last_gcode_path: str = ""
     exported_tool_snapshot: dict[str, Any] = field(default_factory=dict)
@@ -1235,67 +1238,100 @@ def audit_toolpaths_reach_and_collet(
     }
 
 
-def build_default_operations(setup: TwoSidedSetupSpec, has_back: bool, has_holes: bool) -> list[CAMOperationSpec]:
-    """Generate a sensible, editable named operation sequence driven strictly by the current project's geometry."""
+def build_default_operations(
+    setup: TwoSidedSetupSpec,
+    has_back: bool = False,
+    has_holes: bool = True,
+    *,
+    has_front: bool | None = None,
+    doc: Any = None,
+) -> list[CAMOperationSpec]:
+    """Generate an ordered machining sequence driven strictly by the current project's geometry and active relief faces."""
+    if doc is not None:
+        try:
+            from cnc_vector_studio.cam.pipeline_state import analyze_project_cam_readiness
+
+            info = analyze_project_cam_readiness(doc)
+            if has_front is None:
+                has_front = bool(info.get("has_front_relief")) or (not bool(info.get("has_back_relief")))
+            if not has_back:
+                has_back = bool(info.get("has_back_relief"))
+            if has_holes:
+                has_holes = int(info.get("inner_openings_est", 0)) > 0
+        except Exception:
+            pass
+    if has_front is None:
+        has_front = True
+
     ops: list[CAMOperationSpec] = []
     t_rough = setup.get_tool("T1")
     t_inside = setup.get_tool("T2")
     t_fin = setup.get_tool("T3")
     t_rest = setup.get_tool("T4")
     t_drill = setup.get_tool("T6")
+    step_num = 1
 
     if setup.job_type == "two_sided" and has_back:
         ops.append(CAMOperationSpec(
-            op_id="op_dowel", name="1. Registration Dowel Pins", op_kind="dowel_drill", face="front",
+            op_id="op_dowel", name=f"{step_num}. Registration Dowel Pins", op_kind="dowel_drill", face="front",
             tool_id=t_drill.tool_id, spindle_rpm=t_drill.spindle_rpm, feed_rate_mm_min=t_drill.feed_rate_mm_min,
             plunge_rate_mm_min=t_drill.plunge_rate_mm_min, pass_depth_mm=t_drill.pass_depth_mm, safe_z_mm=t_drill.safe_z_mm,
         ))
-    ops.append(CAMOperationSpec(
-        op_id="op_f_rough", name="2. Front 3D Roughing", op_kind="3d_roughing", face="front",
-        tool_id=t_rough.tool_id, spindle_rpm=t_rough.spindle_rpm, feed_rate_mm_min=t_rough.feed_rate_mm_min,
-        plunge_rate_mm_min=t_rough.plunge_rate_mm_min, pass_depth_mm=t_rough.pass_depth_mm, stepover_pct=t_rough.stepover_pct,
-        safe_z_mm=t_rough.safe_z_mm, stock_to_leave_mm=0.6,
-    ))
-    ops.append(CAMOperationSpec(
-        op_id="op_f_fin", name="3. Front 3D Finishing", op_kind="3d_finishing", face="front",
-        tool_id=t_fin.tool_id, spindle_rpm=t_fin.spindle_rpm, feed_rate_mm_min=t_fin.feed_rate_mm_min,
-        plunge_rate_mm_min=t_fin.plunge_rate_mm_min, pass_depth_mm=t_fin.pass_depth_mm, stepover_pct=t_fin.stepover_pct,
-        safe_z_mm=t_fin.safe_z_mm,
-    ))
-    ops.append(CAMOperationSpec(
-        op_id="op_f_rest", name="4. Front 3D Rest Detail", op_kind="3d_rest_machining", face="front",
-        tool_id=t_rest.tool_id, spindle_rpm=t_rest.spindle_rpm, feed_rate_mm_min=t_rest.feed_rate_mm_min,
-        plunge_rate_mm_min=t_rest.plunge_rate_mm_min, pass_depth_mm=t_rest.pass_depth_mm, stepover_pct=t_rest.stepover_pct,
-        safe_z_mm=t_rest.safe_z_mm,
-    ))
-    if has_holes:
+        step_num += 1
+    if has_front:
         ops.append(CAMOperationSpec(
-            op_id="op_inside", name="5. Inside Through-Hole Cuts (Ramped)", op_kind="2d_inside_cut", face="front",
-            tool_id=t_inside.tool_id, spindle_rpm=t_inside.spindle_rpm, feed_rate_mm_min=t_inside.feed_rate_mm_min,
-            plunge_rate_mm_min=t_inside.plunge_rate_mm_min, pass_depth_mm=t_inside.pass_depth_mm, safe_z_mm=t_inside.safe_z_mm,
-        ))
-    if setup.job_type == "two_sided" and has_back:
-        ops.append(CAMOperationSpec(
-            op_id="op_b_rough", name="6. Back 3D Roughing (Flipped)", op_kind="3d_roughing", face="back",
+            op_id="op_f_rough", name=f"{step_num}. Front 3D Roughing", op_kind="3d_roughing", face="front",
             tool_id=t_rough.tool_id, spindle_rpm=t_rough.spindle_rpm, feed_rate_mm_min=t_rough.feed_rate_mm_min,
             plunge_rate_mm_min=t_rough.plunge_rate_mm_min, pass_depth_mm=t_rough.pass_depth_mm, stepover_pct=t_rough.stepover_pct,
             safe_z_mm=t_rough.safe_z_mm, stock_to_leave_mm=0.6,
         ))
+        step_num += 1
         ops.append(CAMOperationSpec(
-            op_id="op_b_fin", name="7. Back 3D Finishing (Flipped)", op_kind="3d_finishing", face="back",
+            op_id="op_f_fin", name=f"{step_num}. Front 3D Finishing", op_kind="3d_finishing", face="front",
             tool_id=t_fin.tool_id, spindle_rpm=t_fin.spindle_rpm, feed_rate_mm_min=t_fin.feed_rate_mm_min,
             plunge_rate_mm_min=t_fin.plunge_rate_mm_min, pass_depth_mm=t_fin.pass_depth_mm, stepover_pct=t_fin.stepover_pct,
             safe_z_mm=t_fin.safe_z_mm,
         ))
+        step_num += 1
         ops.append(CAMOperationSpec(
-            op_id="op_outside", name="8. Final Outside Cutout + Tabs (Back)", op_kind="2d_outside_tabs", face="back",
+            op_id="op_f_rest", name=f"{step_num}. Front 3D Rest Detail", op_kind="3d_rest_machining", face="front",
+            tool_id=t_rest.tool_id, spindle_rpm=t_rest.spindle_rpm, feed_rate_mm_min=t_rest.feed_rate_mm_min,
+            plunge_rate_mm_min=t_rest.plunge_rate_mm_min, pass_depth_mm=t_rest.pass_depth_mm, stepover_pct=t_rest.stepover_pct,
+            safe_z_mm=t_rest.safe_z_mm,
+        ))
+        step_num += 1
+    if has_holes:
+        ops.append(CAMOperationSpec(
+            op_id="op_inside", name=f"{step_num}. Inside Through-Hole Cuts (Ramped)", op_kind="2d_inside_cut", face="front",
+            tool_id=t_inside.tool_id, spindle_rpm=t_inside.spindle_rpm, feed_rate_mm_min=t_inside.feed_rate_mm_min,
+            plunge_rate_mm_min=t_inside.plunge_rate_mm_min, pass_depth_mm=t_inside.pass_depth_mm, safe_z_mm=t_inside.safe_z_mm,
+        ))
+        step_num += 1
+    if (setup.job_type == "two_sided" and has_back) or (not has_front and has_back):
+        ops.append(CAMOperationSpec(
+            op_id="op_b_rough", name=f"{step_num}. Back 3D Roughing (Flipped)", op_kind="3d_roughing", face="back",
+            tool_id=t_rough.tool_id, spindle_rpm=t_rough.spindle_rpm, feed_rate_mm_min=t_rough.feed_rate_mm_min,
+            plunge_rate_mm_min=t_rough.plunge_rate_mm_min, pass_depth_mm=t_rough.pass_depth_mm, stepover_pct=t_rough.stepover_pct,
+            safe_z_mm=t_rough.safe_z_mm, stock_to_leave_mm=0.6,
+        ))
+        step_num += 1
+        ops.append(CAMOperationSpec(
+            op_id="op_b_fin", name=f"{step_num}. Back 3D Finishing (Flipped)", op_kind="3d_finishing", face="back",
+            tool_id=t_fin.tool_id, spindle_rpm=t_fin.spindle_rpm, feed_rate_mm_min=t_fin.feed_rate_mm_min,
+            plunge_rate_mm_min=t_fin.plunge_rate_mm_min, pass_depth_mm=t_fin.pass_depth_mm, stepover_pct=t_fin.stepover_pct,
+            safe_z_mm=t_fin.safe_z_mm,
+        ))
+        step_num += 1
+        ops.append(CAMOperationSpec(
+            op_id="op_outside", name=f"{step_num}. Final Outside Cutout + Tabs", op_kind="2d_outside_tabs",
+            face=("back" if setup.job_type == "two_sided" else "front"),
             tool_id=t_rough.tool_id, spindle_rpm=t_rough.spindle_rpm, feed_rate_mm_min=t_rough.feed_rate_mm_min,
             plunge_rate_mm_min=t_rough.plunge_rate_mm_min, pass_depth_mm=t_rough.pass_depth_mm, safe_z_mm=t_rough.safe_z_mm,
             tab_count=4, tab_width_mm=8.0, tab_height_mm=3.5,
         ))
     else:
         ops.append(CAMOperationSpec(
-            op_id="op_outside", name="6. Final Outside Cutout + Tabs", op_kind="2d_outside_tabs", face="front",
+            op_id="op_outside", name=f"{step_num}. Final Outside Cutout + Tabs", op_kind="2d_outside_tabs", face="front",
             tool_id=t_rough.tool_id, spindle_rpm=t_rough.spindle_rpm, feed_rate_mm_min=t_rough.feed_rate_mm_min,
             plunge_rate_mm_min=t_rough.plunge_rate_mm_min, pass_depth_mm=t_rough.pass_depth_mm, safe_z_mm=t_rough.safe_z_mm,
             tab_count=4, tab_width_mm=8.0, tab_height_mm=3.5,

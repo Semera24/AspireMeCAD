@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "cnc-vector-studio"
-version = "0.1.0"
+version = "1.9.0"
 description = "Offline desktop raster-to-vector preparation tool for CNC artwork."
 readme = "README.md"
 requires-python = ">=3.12,<3.15"

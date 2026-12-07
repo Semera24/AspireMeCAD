@@ -5283,6 +5283,15 @@ class MainWindow(QMainWindow, MainWindowReliefMixin):
                 )
 
     def _on_undo(self) -> None:
+        # If an uncommitted live transform is pending in 3D Assembly or Relief Regions, Undo reverts it immediately!
+        cap = getattr(self, "component_assembly_panel", None)
+        if cap is not None and getattr(cap, "_pending_backup", None) is not None:
+            cap.cancel_pending_edit()
+            return
+        rrp = getattr(self, "relief_regions_panel", None)
+        if rrp is not None and getattr(rrp, "_pending_transform_backup", None) is not None:
+            rrp.cancel_pending_transform()
+            return
         if not self._undo_stack or self._current_doc is None:
             return
         entry = self._undo_stack.pop()
@@ -6295,22 +6304,27 @@ class MainWindow(QMainWindow, MainWindowReliefMixin):
         """Atomically save the active project to `dest_path` without prompting."""
         if self._current_doc is None:
             return False
+        from cnc_vector_studio.ui.dialog_dirs import remember_dialog_dir
+
         self._persist_3d_appearance_to_doc()
         try:
+            dest_p = Path(dest_path)
+            self._current_doc.project_name = dest_p.stem
             src_img = self._image_info.normalized_rgba_path if self._image_info is not None else None
-            save_project_archive(dest_path, src_img, self._current_doc)
-            self._current_project_path = Path(dest_path)
+            save_project_archive(dest_p, src_img, self._current_doc)
+            self._current_project_path = dest_p
             self._current_doc.is_dirty = False
             self._exported_current = True
-            self._remember_last_project(dest_path)
+            self._remember_last_project(dest_p)
+            remember_dialog_dir("project", dest_p)
             if hasattr(self, "_update_window_title"):
                 self._update_window_title()
             if auto:
                 from datetime import datetime
                 ts = datetime.now().strftime("%H:%M:%S")
-                self.statusBar().showMessage(f"Auto-saved '{dest_path.name}' at {ts}", 6000)
+                self.statusBar().showMessage(f"Auto-saved '{dest_p.name}' at {ts}", 6000)
             else:
-                self.statusBar().showMessage(f"Saved: {dest_path.name}", 6000)
+                self.statusBar().showMessage(f"Saved: {dest_p.name}", 6000)
             return True
         except ProjectArchiveError as exc:
             if not auto:
@@ -6333,6 +6347,8 @@ class MainWindow(QMainWindow, MainWindowReliefMixin):
         """File -> Save Project As... (Cmd+Shift+S): prompts for a new .cncvector filename."""
         if self._current_doc is None:
             return
+        from cnc_vector_studio.ui.dialog_dirs import get_last_dialog_dir, remember_dialog_dir
+
         default_stem = (
             self._current_project_path.stem
             if getattr(self, "_current_project_path", None) is not None
@@ -6342,11 +6358,14 @@ class MainWindow(QMainWindow, MainWindowReliefMixin):
                 else (self._current_doc.project_name or "Cross_Project")
             )
         )
+        start_dir = get_last_dialog_dir("project", fallback=getattr(self, "_current_project_path", None))
+        default_full = str(Path(start_dir) / f"{default_stem}.cncvector")
         dest_str, _ = QFileDialog.getSaveFileName(
-            self, "Save Project As", f"{default_stem}.cncvector", "CNC Vector Project (*.cncvector)"
+            self, "Save Project As", default_full, "CNC Vector Project (*.cncvector)"
         )
         if not dest_str:
             return
+        remember_dialog_dir("project", dest_str)
         self._save_project_to_path(Path(dest_str), auto=False)
 
     def _init_autosave(self) -> None:
@@ -6439,15 +6458,22 @@ class MainWindow(QMainWindow, MainWindowReliefMixin):
                 self.statusBar().showMessage("Auto-Save turned off.", 5000)
 
     def _on_open_project(self) -> None:
+        from cnc_vector_studio.ui.dialog_dirs import get_last_dialog_dir, remember_dialog_dir
+
+        start_dir = get_last_dialog_dir("project", fallback=getattr(self, "_current_project_path", None))
         file_str, _ = QFileDialog.getOpenFileName(
-            self, "Open CNC Vector Project", "", "CNC Vector Project (*.cncvector)"
+            self, "Open CNC Vector Project", start_dir, "CNC Vector Project (*.cncvector)"
         )
         if file_str:
+            remember_dialog_dir("project", file_str)
             self._load_project_file(Path(file_str))
 
     def _load_project_file(self, path: Path) -> None:
+        from cnc_vector_studio.ui.dialog_dirs import remember_dialog_dir
+
         try:
             doc, src_png = load_project_archive(path, self._work_dir)
+            remember_dialog_dir("project", path)
         except ProjectArchiveError as exc:
             QMessageBox.warning(self, "Cannot Open Project", str(exc))
             return

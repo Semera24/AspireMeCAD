@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from PySide6.QtCore import Qt, QTimer, Signal
-from PySide6.QtGui import QColor
+from PySide6.QtGui import QColor, QPixmap
 from PySide6.QtWidgets import (
     QCheckBox,
     QColorDialog,
@@ -76,6 +76,15 @@ class ToolpathPreviewPanel(QWidget):
         lay.setContentsMargins(6, 6, 12, 10)
         lay.setSpacing(7)
 
+        # 0. SOURCE REVISION BANNER & SIMULATION TELEMETRY
+        self.lbl_source_banner = QLabel("Source: —")
+        self.lbl_source_banner.setWordWrap(True)
+        self.lbl_source_banner.setStyleSheet(
+            "font-size: 10px; font-weight: 700; color: #0f766e; background: #f0fdfa; "
+            "border: 1px solid #99f6e4; border-radius: 4px; padding: 4px 6px;"
+        )
+        lay.addWidget(self.lbl_source_banner)
+
         # ---------------------------------------------------------------------
         # 1. WOOD & MACHINED AREA COLOR
         # ---------------------------------------------------------------------
@@ -97,6 +106,7 @@ class ToolpathPreviewPanel(QWidget):
         self.combo_color_mode.addItem("Natural Wood Color", "material")
         self.combo_color_mode.addItem("Single Fill Color", "global_fill")
         self.combo_color_mode.addItem("Color per Toolpath", "toolpath_color")
+        self.combo_color_mode.addItem("Comparison (Target vs Sim)", "comparison")
         self.combo_color_mode.currentIndexChanged.connect(self._on_appearance_changed)
         cf.addRow("Cut color:", self.combo_color_mode)
 
@@ -121,14 +131,18 @@ class ToolpathPreviewPanel(QWidget):
         cf.addRow("Fill swatch:", swatch_row)
 
         chk_row = QHBoxLayout()
-        chk_row.setSpacing(8)
-        self.chk_animate = QCheckBox("Animate cutting")
+        chk_row.setSpacing(6)
+        self.chk_animate = QCheckBox("Animate")
         self.chk_animate.setChecked(True)
         self.chk_draw_tool = QCheckBox("Show tool")
         self.chk_draw_tool.setChecked(True)
         self.chk_draw_tool.toggled.connect(lambda _c: self._emit_current_frame())
+        self.chk_auto_update = QCheckBox("Auto-Update")
+        self.chk_auto_update.setChecked(True)
+        self.chk_auto_update.setToolTip("Automatically refresh preview when Include/Visible checkboxes change.")
         chk_row.addWidget(self.chk_animate)
         chk_row.addWidget(self.chk_draw_tool)
+        chk_row.addWidget(self.chk_auto_update)
         cf.addRow(chk_row)
         lay.addWidget(grp_col)
 
@@ -195,11 +209,17 @@ class ToolpathPreviewPanel(QWidget):
         r_all = QHBoxLayout()
         r_all.setSpacing(4)
         self.btn_prev_all = QPushButton("Preview All")
+        self.btn_prev_all.setToolTip("Simulate all toolpaths on the active face (or all operations).")
         self.btn_prev_all.clicked.connect(self.preview_all_toolpaths)
-        self.btn_prev_vis = QPushButton("Preview Checked")
-        self.btn_prev_vis.clicked.connect(self.preview_checked_toolpaths)
+        self.btn_prev_vis = QPushButton("Preview Visible")
+        self.btn_prev_vis.setToolTip("Simulate only toolpaths marked Visible (👁).")
+        self.btn_prev_vis.clicked.connect(self.preview_visible_toolpaths)
+        self.btn_prev_inc = QPushButton("Preview Included")
+        self.btn_prev_inc.setToolTip("Simulate only checked/Included (☑) toolpaths.")
+        self.btn_prev_inc.clicked.connect(self.preview_checked_toolpaths)
         r_all.addWidget(self.btn_prev_all, 1)
         r_all.addWidget(self.btn_prev_vis, 1)
+        r_all.addWidget(self.btn_prev_inc, 1)
         rl.addLayout(r_all)
 
         r_undo = QHBoxLayout()
@@ -247,7 +267,50 @@ class ToolpathPreviewPanel(QWidget):
         self.lbl_status.setWordWrap(True)
         self.lbl_status.setStyleSheet("font-size: 10px; font-weight: 600; color: #0369a1;")
         rl.addWidget(self.lbl_status)
+
+        self.lbl_stats = QLabel("Removed: 0.0% · Min Web: — · Max Gouge: 0.00 mm · Time: 0.0m")
+        self.lbl_stats.setWordWrap(True)
+        self.lbl_stats.setStyleSheet("font-size: 10px; color: #334155; background: #f8fafc; padding: 3px 5px; border-radius: 3px;")
+        rl.addWidget(self.lbl_stats)
         lay.addWidget(grp_run)
+
+        # ---------------------------------------------------------------------
+        # 2B. GEOMETRY & PIXEL PROBE + CROSS-SECTION SLICE
+        # ---------------------------------------------------------------------
+        grp_probe = QGroupBox("Hover Geometry Probe && Cross-Section")
+        pl = QVBoxLayout(grp_probe)
+        pl.setContentsMargins(6, 8, 6, 6)
+        pl.setSpacing(4)
+
+        self.lbl_probe = QLabel("Hover over preview image to inspect contour closure, target relief, cut depth & web.")
+        self.lbl_probe.setWordWrap(True)
+        self.lbl_probe.setStyleSheet("font-size: 10px; color: #1e293b; background: #f1f5f9; padding: 4px 6px; border-radius: 4px;")
+        pl.addWidget(self.lbl_probe)
+
+        sec_row = QHBoxLayout()
+        sec_row.setSpacing(4)
+        self.chk_section = QCheckBox("Cross-Section")
+        self.chk_section.setChecked(False)
+        self.chk_section.toggled.connect(self._update_section_slice)
+        self.combo_sec_axis = QComboBox()
+        self.combo_sec_axis.addItem("X Slice (Y=const)", "x")
+        self.combo_sec_axis.addItem("Y Slice (X=const)", "y")
+        self.combo_sec_axis.currentIndexChanged.connect(self._update_section_slice)
+        self.slider_sec_pos = QSlider(Qt.Orientation.Horizontal)
+        self.slider_sec_pos.setRange(5, 95)
+        self.slider_sec_pos.setValue(50)
+        self.slider_sec_pos.valueChanged.connect(self._update_section_slice)
+        sec_row.addWidget(self.chk_section)
+        sec_row.addWidget(self.combo_sec_axis)
+        sec_row.addWidget(self.slider_sec_pos, 1)
+        pl.addLayout(sec_row)
+
+        self.lbl_sec_img = QLabel()
+        self.lbl_sec_img.setMinimumHeight(96)
+        self.lbl_sec_img.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.lbl_sec_img.setVisible(False)
+        pl.addWidget(self.lbl_sec_img)
+        lay.addWidget(grp_probe)
 
         # ---------------------------------------------------------------------
         # 3. TOOLPATHS LIST (Select or Check/Uncheck)
@@ -277,17 +340,29 @@ class ToolpathPreviewPanel(QWidget):
         )
 
     def refresh(self, *, emit_blank_if_empty: bool = False) -> None:
+        from cnc_vector_studio.cam.pipeline_state import analyze_project_cam_readiness, composite_revision_tag
+
         sess = self._get_session()
         if sess is None or sess.doc is None:
             return
         self._setup = sess.get_two_sided_setup()
         self.engine.ensure_initialized(sess.doc, self._setup)
+        if hasattr(self, "lbl_source_banner"):
+            info = analyze_project_cam_readiness(sess.doc)
+            rev_tag = composite_revision_tag(sess.doc)
+            self.lbl_source_banner.setText(
+                f"Rev: {rev_tag} · Face: {self._active_face.upper()} · "
+                f"Relief F={info['front_relief_max_z_mm']:.1f}mm / B={info['back_relief_max_z_mm']:.1f}mm"
+            )
         cur = self.list_ops.currentRow()
         self.list_ops.blockSignals(True)
         self.list_ops.clear()
         for op in self._setup.operations:
             side = "Front" if op.face == "front" else "Back"
-            item = QListWidgetItem(f"[{side}] {op.name} ({op.tool_id})")
+            vis_tag = "👁" if getattr(op, "visible", True) else "·"
+            st_tag = "NO CUT" if op.status == "blocked" else ("STALE" if op.status == "stale" else "")
+            suf = f" [{st_tag}]" if st_tag else ""
+            item = QListWidgetItem(f"{vis_tag} [{side}] {op.name} ({op.tool_id}){suf}")
             item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
             item.setCheckState(Qt.CheckState.Checked if op.enabled else Qt.CheckState.Unchecked)
             item.setData(Qt.ItemDataRole.UserRole, op.op_id)
@@ -326,6 +401,13 @@ class ToolpathPreviewPanel(QWidget):
                 op.enabled = item.checkState() == Qt.CheckState.Checked
                 break
         sess.save_two_sided_setup(self._setup)
+        if hasattr(self, "chk_auto_update") and self.chk_auto_update.isChecked():
+            self.engine.reset_blank()
+            if any(op.enabled for op in self._setup.operations):
+                self.preview_checked_toolpaths()
+            else:
+                self._emit_current_frame()
+                self.lbl_status.setText("0 toolpaths Included (☑) — wood blank reset.")
 
     def _on_appearance_changed(self) -> None:
         self.engine.set_wood_style(str(self.combo_wood.currentData() or "light_birch"))
@@ -399,23 +481,91 @@ class ToolpathPreviewPanel(QWidget):
         if self._setup is None:
             self.refresh()
         ops = [op for op in (self._setup.operations if self._setup else []) if op.face == self._active_face]
-        if not ops and self._setup:
-            ops = list(self._setup.operations)
+        if not ops:
+            self.lbl_status.setText(
+                f"No toolpaths configured on {self._active_face.upper()} face — add or generate recommended toolpaths first."
+            )
+            self._emit_current_frame()
+            return
+        self.engine.reset_blank()
         self._run_ops(ops, f"All {self._active_face.capitalize()} Toolpaths")
+
+    def preview_visible_toolpaths(self) -> None:
+        if self._setup is None:
+            self.refresh()
+        ops = [op for op in (self._setup.operations if self._setup else []) if bool(getattr(op, "visible", True))]
+        if not ops:
+            self.lbl_status.setText("No Visible (👁) toolpaths selected — mark at least one toolpath Visible first.")
+            self._emit_current_frame()
+            return
+        self.engine.reset_blank()
+        self._run_ops(ops, "Visible Toolpaths")
 
     def preview_checked_toolpaths(self) -> None:
         if self._setup is None:
             self.refresh()
         ops = [op for op in (self._setup.operations if self._setup else []) if op.enabled]
-        self._run_ops(ops, "Checked Toolpaths")
+        if not ops:
+            self.lbl_status.setText("No Included (☑) toolpaths checked — check at least one toolpath or click Preview All.")
+            self._emit_current_frame()
+            return
+        self.engine.reset_blank()
+        self._run_ops(ops, "Included Toolpaths")
+
+    def preview_included_toolpaths(self) -> None:
+        self.preview_checked_toolpaths()
+
+    def run_assembled_carved_wood_preview(self, face: str = "back") -> None:
+        """
+        Unified Project-to-CAM carved wood simulation on `face`:
+        Evaluates authoritative assembled + region relief and simulates real G-code operations cleanly.
+        """
+        from cnc_vector_studio.cam.two_sided_setup import build_default_operations
+
+        sess = self._get_session()
+        if sess is None or sess.doc is None:
+            return
+        self._active_face = "back" if face == "back" else "front"
+        self.refresh(emit_blank_if_empty=False)
+        if self._setup is None:
+            self._setup = sess.get_two_sided_setup()
+
+        # If no operations cover the requested face yet, synthesize recommended ops from project geometry & relief
+        ops_face = [op for op in self._setup.operations if op.enabled and op.face == self._active_face]
+        if not ops_face:
+            holes_info = sess.list_model_contours_and_holes()
+            n_holes = len(holes_info.get("holes", []))
+            self._setup.operations = build_default_operations(
+                self._setup,
+                has_back=(self._setup.job_type == "two_sided" or self._active_face == "back"),
+                has_holes=(n_holes > 0),
+                doc=sess.doc,
+            )
+            sess.save_two_sided_setup(self._setup)
+            self.refresh(emit_blank_if_empty=False)
+
+        ops = [op for op in self._setup.operations if op.enabled]
+        self.engine.reset_blank()
+        if ops:
+            self.engine.enqueue_operations(sess.doc, self._setup, ops)
+            self.engine.finish_all_pending()
+        self.progress.setValue(100)
+        self.lbl_status.setText(
+            f"✓ Carved wood simulation complete ({self._active_face.upper()} face via G-code CAM pipeline). "
+            "Hover to probe depth/openings or flip Front/Back."
+        )
+        self._emit_current_frame()
 
     def preview_all_sides(self) -> None:
         if self._setup is None:
             self.refresh()
         ops = [op for op in (self._setup.operations if self._setup else []) if op.enabled]
-        if not ops and self._setup:
-            ops = list(self._setup.operations)
-        self._run_ops(ops, "All Sides (Front & Back)")
+        if not ops:
+            self.lbl_status.setText("No Included (☑) toolpaths checked — check toolpaths or click Preview All.")
+            self._emit_current_frame()
+            return
+        self.engine.reset_blank()
+        self._run_ops(ops, "All Sides (Included Front & Back)")
 
     def _segments_per_tick(self) -> int:
         sp = int(self.slider_speed.value())
@@ -553,13 +703,52 @@ class ToolpathPreviewPanel(QWidget):
         out_dir = Path.home() / ".cnc_vector_studio" / "preview_components"
         out_dir.mkdir(parents=True, exist_ok=True)
         out_png = out_dir / f"preview_3d_{self._active_face}_{uuid.uuid4().hex[:6]}.png"
-        cv2.imwrite(str(out_png), np.round(h01 * 65535.0).astype(np.uint16))
+        cv2.imwrite(str(out_png), np.round(np.flipud(h01) * 65535.0).astype(np.uint16))
 
         sw = float(getattr(eng, "stock_w_mm", 300.0) or 300.0)
         sh = float(getattr(eng, "stock_h_mm", 300.0) or 300.0)
         self.lbl_status.setText(f"Converted preview -> 3D Component ({sw:.0f} × {sh:.0f} mm, Z={out_z_mm:.2f} mm).")
         self.create_3d_component_requested.emit(str(out_png), sw, sh, float(out_z_mm), self._active_face)
         return out_png
+
+    def probe_at_uv(self, u: float, v: float) -> None:
+        """Inspect hovered preview pixel with the Geometry + Volumetric Pixel Probe."""
+        from cnc_vector_studio.cam.pipeline_state import probe_preview_pixel
+
+        sess = self._get_session()
+        if sess is None or getattr(sess, "doc", None) is None or self.engine.ny <= 2:
+            return
+        if self._setup is None:
+            self._setup = sess.get_two_sided_setup()
+        info = probe_preview_pixel(
+            sess.doc,
+            self.engine,
+            face=self._active_face,
+            setup=self._setup,
+            u=u,
+            v=v,
+        )
+        if hasattr(self, "lbl_probe"):
+            self.lbl_probe.setText(
+                f"<b>{info['classification']}</b> · X={info['stock_x_mm']:.1f} Y={info['stock_y_mm']:.1f}mm<br>"
+                f"Cut={info['cut_depth_mm']:.2f}mm / Target={info['target_depth_mm']:.2f}mm · "
+                f"Web={info['remaining_wood_mm']:.2f}mm<br>{info['detail']}"
+            )
+
+    def _update_section_slice(self) -> None:
+        if not hasattr(self, "chk_section") or not hasattr(self, "lbl_sec_img"):
+            return
+        show = bool(self.chk_section.isChecked())
+        self.lbl_sec_img.setVisible(show)
+        if not show or self.engine.ny <= 2:
+            return
+        axis = str(self.combo_sec_axis.currentData() or "x")
+        frac = float(self.slider_sec_pos.value()) / 100.0
+        png = self.engine.render_section_png(axis=axis, pos_frac=frac, width=320, height=120)
+        if png:
+            pm = QPixmap()
+            pm.loadFromData(png, "PNG")
+            self.lbl_sec_img.setPixmap(pm)
 
     def _emit_current_frame(self) -> None:
         if self.engine.ny <= 2 or self.engine.nx <= 2:
@@ -571,6 +760,18 @@ class ToolpathPreviewPanel(QWidget):
             draw_tool=self.chk_draw_tool.isChecked(),
         )
         self._last_png = png
+        if hasattr(self, "lbl_stats"):
+            st = self.engine.get_statistics()
+            self.lbl_stats.setText(
+                f"Removed: {st['material_removed_pct']:.1f}% · Min Web: {st['min_remaining_wood_mm']:.2f} mm · "
+                f"Max Gouge: {st['max_gouge_mm']:.2f} mm · Time: {st['est_total_time_min']:.1f}m"
+            )
+            if hasattr(self, "lbl_source_banner") and st.get("source_rev_tag"):
+                self.lbl_source_banner.setText(
+                    f"Rev: {st['source_rev_tag']} · Face: {self._active_face.upper()} · "
+                    f"Cut F={st['front_cut_max_mm']:.2f}mm / B={st['back_cut_max_mm']:.2f}mm"
+                )
+        self._update_section_slice()
         side = self._active_face.upper()
         op_txt = self.engine.active_op_name() or "Interactive Material Preview"
         banner = f"TOOLPATH PREVIEW ({side}) · {op_txt}"
