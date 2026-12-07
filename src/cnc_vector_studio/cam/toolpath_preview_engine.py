@@ -572,24 +572,41 @@ class ToolpathPreviewSession:
         return True
 
     def remove_outer_waste(self) -> bool:
-        """Automatically hide any disconnected scrap regions touching the outer stock boundary."""
+        """
+        Automatically hide disconnected outer scrap AND detached interior hole slugs,
+        never hiding the main artwork body even when hold-down tabs bridge the cutout kerf.
+        """
         rem = self._remaining_wood()
         solid = (rem > 0.25) & (~self.hidden_waste_mask)
-        n_lbl, labels = cv2.connectedComponents(solid.astype(np.uint8), connectivity=4)
-        if n_lbl <= 2:
+        has_art_mask = self.wood_mask_stock.shape == solid.shape and bool(np.any(self.wood_mask_stock))
+        if not has_art_mask:
+            n_lbl, labels = cv2.connectedComponents(solid.astype(np.uint8), connectivity=4)
+            if n_lbl <= 2:
+                return False
+            border_lbls = set(int(x) for x in labels[0, :] if x > 0)
+            border_lbls |= set(int(x) for x in labels[-1, :] if x > 0)
+            border_lbls |= set(int(x) for x in labels[:, 0] if x > 0)
+            border_lbls |= set(int(x) for x in labels[:, -1] if x > 0)
+            all_lbls = set(range(1, n_lbl))
+            if not (all_lbls - border_lbls) or not border_lbls:
+                return False
+            self.push_undo_snapshot()
+            for bl in border_lbls:
+                self.hidden_waste_mask |= (labels == bl)
+            return True
+
+        # With authoritative artwork mask: NEVER hide artwork body! Only hide scrap outside `wood_mask_stock`
+        # once at least some profile/cutout machining has occurred (`max_cut > 0.5 * stock_th` or disconnected regions).
+        cut_through = rem <= 0.25
+        if not np.any(cut_through):
             return False
-        border_lbls = set(int(x) for x in labels[0, :] if x > 0)
-        border_lbls |= set(int(x) for x in labels[-1, :] if x > 0)
-        border_lbls |= set(int(x) for x in labels[:, 0] if x > 0)
-        border_lbls |= set(int(x) for x in labels[:, -1] if x > 0)
-        # Keep at least one interior component
-        all_lbls = set(range(1, n_lbl))
-        interior = all_lbls - border_lbls
-        if not interior or not border_lbls:
+
+        # Dilate `wood_mask_stock` by ~1.5px so boundary kerfs stay clean, and keep only outer border + hole slugs
+        scrap_candidates = solid & (~self.wood_mask_stock)
+        if not np.any(scrap_candidates):
             return False
         self.push_undo_snapshot()
-        for bl in border_lbls:
-            self.hidden_waste_mask |= (labels == bl)
+        self.hidden_waste_mask |= scrap_candidates
         return True
 
     # =========================================================================

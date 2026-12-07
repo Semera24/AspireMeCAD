@@ -1322,13 +1322,16 @@ def render_orbit_3d_clay_rgb(
     out_h: int = 580,
     stock_thickness_mm: float = 0.0,
 ) -> np.ndarray:
-    """Fast vectorized 3D orbitable raking-light clay renderer (supports oblique, side profile, and solid board thickness)."""
+    """
+    Fast, solid, artifact-free 3D orbitable raking-light clay renderer.
+    Uses smoothed sub-pixel contour ribbons + dense top surface with depth sorting
+    so hole interiors and outer walls render as smooth solid timber without vertical hairs.
+    """
     h_in, w_in = z_mm.shape[:2]
-    # Downsample to a crisp ~280px grid for real-time interactive orbit (< 35 ms)
-    max_grid = 280
+    max_grid = 420
     sc = min(1.0, float(max_grid) / max(1.0, float(max(h_in, w_in))))
-    gw = max(32, int(round(w_in * sc)))
-    gh = max(32, int(round(h_in * sc)))
+    gw = max(48, int(round(w_in * sc)))
+    gh = max(48, int(round(h_in * sc)))
 
     z_ds = cv2.resize(z_mm.astype(np.float32), (gw, gh), interpolation=cv2.INTER_AREA)
     fg_ds = cv2.resize(fg_mask.astype(np.uint8), (gw, gh), interpolation=cv2.INTER_NEAREST) > 0
@@ -1343,7 +1346,6 @@ def render_orbit_3d_clay_rgb(
         viewer_z_exaggeration=viewer_z_exaggeration,
     )
 
-    # Physical 3D coordinates centered at (0, 0, 0)
     xs = np.linspace(-width_mm * 0.5, width_mm * 0.5, gw, dtype=np.float32)
     ys = np.linspace(height_mm * 0.5, -height_mm * 0.5, gh, dtype=np.float32)
     X, Y = np.meshgrid(xs, ys)
@@ -1358,56 +1360,106 @@ def render_orbit_3d_clay_rgb(
     pts_z = [Z_top[valid]]
     pts_c = [shaded[valid]]
 
-    # Extrude solid, smooth wood slab thickness underneath outer silhouette + all 22 through-holes when stock_thickness_mm > 0
-    slab_mm = max(0.0, float(stock_thickness_mm))
-    if slab_mm >= 1.0:
-        eroded = cv2.erode(fg_ds.astype(np.uint8), np.ones((3, 3), np.uint8), iterations=1) > 0
-        edge_m = fg_ds & (~eroded)
-        ex = X[edge_m]
-        ey = Y[edge_m]
-        ez_top = Z_top[edge_m]
-        # Compute smooth outward edge normal so curved wood side walls shade like solid timber!
-        fg_f = cv2.GaussianBlur(fg_ds.astype(np.float32), (5, 5), 1.0)
-        gy_e, gx_e = np.gradient(fg_f)
-        enx = -gx_e[edge_m]
-        eny = -gy_e[edge_m]
-        enlen = np.sqrt(enx * enx + eny * eny) + 1e-6
-        enx /= enlen
-        eny /= enlen
-        edge_light = np.clip(0.62 + 0.28 * (-0.75 * enx - 0.35 * eny), 0.38, 0.92)
+    # Precompute camera angles so we know exact screen density needed for gap-free solid walls
+    yaw = np.deg2rad(float(yaw_deg))
+    pitch = np.deg2rad(float(np.clip(pitch_deg, 5.0, 88.0)))
+    cos_y, sin_y = float(np.cos(yaw)), float(np.sin(yaw))
+    cos_p, sin_p = float(np.cos(pitch)), float(np.sin(pitch))
 
-        n_layers = 48
-        slab_vis = slab_mm * max(1.0, float(viewer_z_exaggeration) * 0.55)
-        for li in range(1, n_layers + 1):
-            frac = float(li) / float(n_layers)
-            shade_f = edge_light * (0.88 - 0.22 * frac)
-            col_edge = np.clip(
-                np.array([196.0, 152.0, 108.0], dtype=np.float32)[None, :] * shade_f[:, None],
-                25,
-                255,
-            ).astype(np.uint8)
-            pts_x.append(ex)
-            pts_y.append(ey)
-            pts_z.append(ez_top - frac * slab_vis)
-            pts_c.append(col_edge)
+    # Estimate screen scale (`fit`) early from bounding box of top surface + slab
+    slab_mm = max(0.0, float(stock_thickness_mm))
+    slab_vis = slab_mm * min(1.8, max(1.0, float(viewer_z_exaggeration) * 0.45)) if slab_mm >= 1.0 else 0.0
+
+    # Extract smooth sub-pixel closed contours (outer boundary + all interior holes) for gap-free solid walls
+    if slab_mm >= 1.0:
+        contours, _ = cv2.findContours(fg_ds.astype(np.uint8), cv2.RETR_CCOMP, cv2.CHAIN_APPROX_NONE)
+        wall_x_list: list[np.ndarray] = []
+        wall_y_list: list[np.ndarray] = []
+        wall_z_top_list: list[np.ndarray] = []
+        wall_light_list: list[np.ndarray] = []
+
+        # Rough scale estimate for contour upsampling density (~0.40 px on output canvas)
+        rough_span = max(width_mm, height_mm, 1.0)
+        approx_fit = min(out_w - 88.0, out_h - 88.0) / rough_span
+        px_per_cell = max(0.8, approx_fit * (width_mm / max(1.0, float(gw - 1))))
+        sub_per_step = max(3, min(6, int(np.ceil(px_per_cell / 0.42))))
+
+        for cnt in contours:
+            if len(cnt) < 6:
+                continue
+            pts_f = cnt[:, 0, :].astype(np.float32)  # (N, 2) in (col, row)
+            # Circular 3-tap smoothing x3 removes staircase pixels cleanly without shrinking holes
+            for _ in range(3):
+                pts_f = 0.25 * np.roll(pts_f, 1, axis=0) + 0.5 * pts_f + 0.25 * np.roll(pts_f, -1, axis=0)
+
+            # Densify closed contour smoothly so adjacent wall columns never leave 1-px vertical gaps
+            nxt_f = np.roll(pts_f, -1, axis=0)
+            ts = np.linspace(0.0, 1.0, sub_per_step, endpoint=False, dtype=np.float32)[:, None]
+            dense = (pts_f[None, :, :] * (1.0 - ts[..., None]) + nxt_f[None, :, :] * ts[..., None]).transpose(1, 0, 2).reshape(-1, 2)
+
+            dc = dense[:, 0]
+            dr = dense[:, 1]
+            wx = -width_mm * 0.5 + (dc / max(1.0, float(gw - 1))) * width_mm
+            wy = height_mm * 0.5 - (dr / max(1.0, float(gh - 1))) * height_mm
+
+            ic = np.clip(np.round(dc).astype(np.int32), 0, gw - 1)
+            ir = np.clip(np.round(dr).astype(np.int32), 0, gh - 1)
+            wz = Z_top[ir, ic]
+
+            # Smooth tangent & outward normal along loop for soft timber wall shading
+            d_prev = np.roll(dense, 2, axis=0)
+            d_next = np.roll(dense, -2, axis=0)
+            tx = d_next[:, 0] - d_prev[:, 0]
+            ty = -(d_next[:, 1] - d_prev[:, 1])  # +Y is up
+            enx = ty
+            eny = -tx
+            elen = np.sqrt(enx * enx + eny * eny) + 1e-6
+            enx /= elen
+            eny /= elen
+            # Rotate normal into camera view or light relative to studio key light (-0.65, 0.55)
+            wl = np.clip(0.64 + 0.28 * (-0.70 * enx + 0.45 * eny), 0.36, 0.94).astype(np.float32)
+
+            wall_x_list.append(wx)
+            wall_y_list.append(wy)
+            wall_z_top_list.append(wz)
+            wall_light_list.append(wl)
+
+        if wall_x_list:
+            ex = np.concatenate(wall_x_list)
+            ey = np.concatenate(wall_y_list)
+            ez_top = np.concatenate(wall_z_top_list)
+            edge_light = np.concatenate(wall_light_list)
+
+            slab_px = slab_vis * approx_fit * cos_p
+            n_layers = max(48, min(140, int(np.ceil(slab_px * 1.45))))
+            for li in range(1, n_layers + 1):
+                frac = float(li) / float(n_layers)
+                shade_f = edge_light * (0.90 - 0.22 * frac)
+                col_edge = np.clip(
+                    np.array([196.0, 152.0, 108.0], dtype=np.float32)[None, :] * shade_f[:, None],
+                    25,
+                    255,
+                ).astype(np.uint8)
+                pts_x.append(ex)
+                pts_y.append(ey)
+                pts_z.append(ez_top - frac * slab_vis)
+                pts_c.append(col_edge)
 
     all_x = np.concatenate(pts_x)
     all_y = np.concatenate(pts_y)
     all_z = np.concatenate(pts_z)
     all_c = np.concatenate(pts_c, axis=0)
 
-    # Rotate by yaw (around Z) then pitch (tilt toward viewer around X)
-    yaw = np.deg2rad(float(yaw_deg))
-    pitch = np.deg2rad(float(np.clip(pitch_deg, 5.0, 88.0)))
-
-    x1 = all_x * np.cos(yaw) - all_y * np.sin(yaw)
-    y1 = all_x * np.sin(yaw) + all_y * np.cos(yaw)
+    x1 = all_x * cos_y - all_y * sin_y
+    y1 = all_x * sin_y + all_y * cos_y
     z1 = all_z
 
-    # Camera looks down at angle `pitch` from horizontal (90 deg = top-down, 10 deg = near side view)
+    # Camera is at (-Y, +Z) looking toward (+Y, -Z):
+    # - Upward on screen (-vy) increases with +Y and +Z
+    # - Closest to camera (largest `vd`) has smallest `y1` and largest `+z1`
     vx = x1
-    vy = -(y1 * np.sin(pitch) + z1 * np.cos(pitch))
-    vd = y1 * np.cos(pitch) - z1 * np.sin(pitch)
+    vy = -(y1 * sin_p + z1 * cos_p)
+    vd = -y1 * cos_p + z1 * sin_p
 
     min_x, max_x = float(vx.min()), float(vx.max())
     min_y, max_y = float(vy.min()), float(vy.max())
@@ -1419,23 +1471,39 @@ def render_orbit_3d_clay_rgb(
     px = np.round((vx - (min_x + max_x) * 0.5) * fit + out_w * 0.5).astype(np.int32)
     py = np.round((vy - (min_y + max_y) * 0.5) * fit + out_h * 0.5).astype(np.int32)
 
-    # Sort back-to-front by depth so foreground ridges & top surface occlude side walls cleanly
     order = np.argsort(vd)
     px = px[order]
     py = py[order]
     vc = all_c[order]
 
     canvas = np.full((out_h, out_w, 3), (34, 41, 52), dtype=np.uint8)
-    step_px = max(1, int(np.ceil(fit * (width_mm / max(1.0, float(gw))) * 0.72)))
-    rad = min(3, step_px)
-    for dy in range(-rad, rad + 1):
-        for dx in range(-rad, rad + 1):
-            qx = px + dx
-            qy = py + dy
-            ok = (qx >= 0) & (qx < out_w) & (qy >= 0) & (qy < out_h)
-            canvas[qy[ok], qx[ok]] = vc[ok]
+    zbuf = np.full((out_h, out_w), -1e9, dtype=np.float32)
+    vd_sorted = vd[order]
+    cell_px = fit * (width_mm / max(1.0, float(gw - 1)))
+    if cell_px <= 1.35:
+        offsets = ((0, 0), (1, 0), (0, 1), (1, 1))
+    else:
+        r_max = min(2, int(np.ceil(cell_px * 0.55)))
+        offsets = [(dx, dy) for dy in range(-r_max + 1, r_max + 1) for dx in range(-r_max + 1, r_max + 1)]
+    for pass_i, (dx, dy) in enumerate(offsets):
+        qx = px + dx
+        qy = py + dy
+        ok = (qx >= 0) & (qx < out_w) & (qy >= 0) & (qy < out_h)
+        qx_ok = qx[ok]
+        qy_ok = qy[ok]
+        vd_ok = vd_sorted[ok]
+        vc_ok = vc[ok]
+        if pass_i == 0:
+            canvas[qy_ok, qx_ok] = vc_ok
+            zbuf[qy_ok, qx_ok] = vd_ok
+        else:
+            closer = vd_ok > zbuf[qy_ok, qx_ok]
+            if np.any(closer):
+                cx = qx_ok[closer]
+                cy = qy_ok[closer]
+                canvas[cy, cx] = vc_ok[closer]
+                zbuf[cy, cx] = vd_ok[closer]
 
-    # Subtle HUD overlay showing orbit angles, board thickness & physical Z range
     cv2.rectangle(canvas, (0, 0), (out_w, 28), (15, 23, 42), -1)
     slab_txt = f"Board: {slab_mm:.1f} mm | " if slab_mm >= 1.0 else ""
     cv2.putText(

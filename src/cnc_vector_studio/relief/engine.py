@@ -1090,7 +1090,11 @@ def evaluate_relief_model(
     part_w_mm = max(1.0, max_x_c - min_x_c)
     part_h_mm = max(1.0, max_y_c - min_y_c)
 
-    stock_th = max(1.0, float(active_spec.stock_thickness_mm or getattr(doc, "stock_thickness_mm", 24.0) or 24.0))
+    if spec is not None:
+        stock_th = max(1.0, float(active_spec.stock_thickness_mm or getattr(doc, "stock_thickness_mm", 24.0) or 24.0))
+    else:
+        stock_th = max(1.0, float(getattr(doc, "stock_thickness_mm", 0.0) or active_spec.stock_thickness_mm or 24.0))
+    active_spec.stock_thickness_mm = stock_th
 
     if active_spec.origin_mode == "part_center_z_mid":
         ox, oy = -part_w_mm * 0.5, -part_h_mm * 0.5
