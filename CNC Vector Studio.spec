@@ -1,5 +1,6 @@
 # -*- mode: python ; coding: utf-8 -*-
 
+import sys
 
 a = Analysis(
     ['src/cnc_vector_studio/app.py'],
@@ -58,17 +59,18 @@ coll = COLLECT(
     upx_exclude=[],
     name='CNC Vector Studio',
 )
-app = BUNDLE(
-    coll,
-    name='CNC Vector Studio.app',
-    icon=None,
-    bundle_identifier='com.cncvectorstudio.app',
-    info_plist={
-        'CFBundleName': 'CNC Vector Studio',
-        'CFBundleDisplayName': 'CNC Vector Studio',
-        'CFBundleIdentifier': 'com.cncvectorstudio.app',
-        'CFBundleVersion': '1.9.0',
-        'CFBundleShortVersionString': '1.9.0',
-        'NSHighResolutionCapable': True,
-    },
-)
+if sys.platform == 'darwin':
+    app = BUNDLE(
+        coll,
+        name='CNC Vector Studio.app',
+        icon=None,
+        bundle_identifier='com.cncvectorstudio.app',
+        info_plist={
+            'CFBundleName': 'CNC Vector Studio',
+            'CFBundleDisplayName': 'CNC Vector Studio',
+            'CFBundleIdentifier': 'com.cncvectorstudio.app',
+            'CFBundleVersion': '1.9.0',
+            'CFBundleShortVersionString': '1.9.0',
+            'NSHighResolutionCapable': True,
+        },
+    )
