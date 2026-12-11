@@ -104,6 +104,7 @@ class ToolpathPreviewPanel(QWidget):
         self.combo_color_mode = QComboBox()
         self.combo_color_mode.setMinimumWidth(0)
         self.combo_color_mode.addItem("Natural Wood Color", "material")
+        self.combo_color_mode.addItem("Laminated / Painted Top-Coat", "painted_surface")
         self.combo_color_mode.addItem("Single Fill Color", "global_fill")
         self.combo_color_mode.addItem("Color per Toolpath", "toolpath_color")
         self.combo_color_mode.addItem("Comparison (Target vs Sim)", "comparison")

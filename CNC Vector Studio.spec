@@ -1,16 +1,18 @@
 # -*- mode: python ; coding: utf-8 -*-
 
 import sys
+from PyInstaller.utils.hooks import collect_dynamic_libs
 
 a = Analysis(
     ['src/cnc_vector_studio/app.py'],
     pathex=['src'],
-    binaries=[],
+    binaries=collect_dynamic_libs('onnxruntime'),
     datas=[
         ('THIRD_PARTY_NOTICES.md', '.'),
         ('src/cnc_vector_studio/assets/clipart_library', 'cnc_vector_studio/assets/clipart_library'),
     ],
     hiddenimports=[
+        'onnxruntime',
         'cnc_vector_studio.relief',
         'cnc_vector_studio.relief.models',
         'cnc_vector_studio.relief.engine',
@@ -20,6 +22,9 @@ a = Analysis(
         'cnc_vector_studio.relief.review_tools',
         'cnc_vector_studio.relief.import_relief',
         'cnc_vector_studio.relief.photo_to_depth',
+        'cnc_vector_studio.relief.pro_depth_studio',
+        'cnc_vector_studio.relief.guided_parts',
+        'cnc_vector_studio.relief.semantic_relief',
         'cnc_vector_studio.cam.relief_cam',
         'cnc_vector_studio.cam.pipeline_state',
         'cnc_vector_studio.geometry.auto_cleanup',

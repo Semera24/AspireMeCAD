@@ -1066,7 +1066,11 @@ def evaluate_relief_model(
     respect_level_visibility: bool = True,
 ) -> ReliefEvaluationResult:
     """Evaluate front and back physical Z surfaces, signed boundary SDF, and CNC thickness checks."""
-    if doc is None or not doc.paths:
+    if doc is None:
+        raise ValueError("Cannot evaluate relief model: VectorDocument is None.")
+    rm_dict = getattr(doc, "relief_model", None) if isinstance(getattr(doc, "relief_model", None), dict) else {}
+    has_relief_src = bool(rm_dict.get("relief_source_only") or rm_dict.get("components") or rm_dict.get("pro_depth_backend"))
+    if not doc.paths and not has_relief_src:
         raise ValueError("Cannot evaluate relief model: VectorDocument has no paths.")
 
     active_spec = spec if spec is not None else ReliefModelSpec.from_dict(getattr(doc, "relief_model", None))
@@ -1081,12 +1085,20 @@ def evaluate_relief_model(
         step_mm = float(active_spec.mesh_resolution_mm or 1.0)
     step_mm = max(0.20, min(4.0, step_mm))
 
-    outer_polys_c, hole_polys_c = _extract_cut_polygons_canvas_mm(doc)
-    ab = compute_artwork_bounds(doc.paths, doc.mm_per_px, doc.canvas_width_px, doc.canvas_height_px)
-    min_x_c = float(ab["min_x_mm"])
-    max_x_c = float(ab["max_x_mm"])
-    min_y_c = float(ab["min_y_mm"])
-    max_y_c = float(ab["max_y_mm"])
+    if doc.paths:
+        outer_polys_c, hole_polys_c = _extract_cut_polygons_canvas_mm(doc)
+        ab = compute_artwork_bounds(doc.paths, doc.mm_per_px, doc.canvas_width_px, doc.canvas_height_px)
+        min_x_c = float(ab["min_x_mm"])
+        max_x_c = float(ab["max_x_mm"])
+        min_y_c = float(ab["min_y_mm"])
+        max_y_c = float(ab["max_y_mm"])
+    else:
+        rso = rm_dict.get("relief_source_only") if isinstance(rm_dict.get("relief_source_only"), dict) else {}
+        pw_fb = float(rm_dict.get("physical_width_mm") or rso.get("placed_width_mm") or getattr(doc, "physical_width_mm", 190.0) or 190.0)
+        ph_fb = float(rm_dict.get("physical_height_mm") or rso.get("placed_height_mm") or getattr(doc, "physical_height_mm", 190.0) or 190.0)
+        min_x_c, min_y_c, max_x_c, max_y_c = 0.0, 0.0, max(10.0, pw_fb), max(10.0, ph_fb)
+        outer_polys_c = [np.array([[0.0, 0.0], [max_x_c, 0.0], [max_x_c, max_y_c], [0.0, max_y_c]], dtype=np.float32)]
+        hole_polys_c = []
     part_w_mm = max(1.0, max_x_c - min_x_c)
     part_h_mm = max(1.0, max_y_c - min_y_c)
 

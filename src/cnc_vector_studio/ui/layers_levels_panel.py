@@ -103,7 +103,18 @@ class LayersLevelsPanel(QWidget):
         self.lbl_layers_hdr.setStyleSheet("font-size: 10px; color: #475569;")
         ll.addWidget(self.lbl_layers_hdr)
 
+        from PySide6.QtWidgets import QCheckBox
+
+        self.chk_hide_empty_layers = QCheckBox("Hide empty layers")
+        self.chk_hide_empty_layers.setStyleSheet("font-size: 10px; color: #334155;")
+        self.chk_hide_empty_layers.toggled.connect(lambda _c: self._apply_layer_empty_filter())
+        ll.addWidget(self.chk_hide_empty_layers)
+
         self.list_layers = QListWidget()
+        self.list_layers.setDragDropMode(QListWidget.DragDropMode.InternalMove)
+        self.list_layers.setDefaultDropAction(Qt.DropAction.MoveAction)
+        self.list_layers.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.list_layers.customContextMenuRequested.connect(self._on_layers_context_menu)
         self.list_layers.currentRowChanged.connect(self._on_layer_row_selected)
         ll.addWidget(self.list_layers, 1)
 
@@ -303,6 +314,40 @@ class LayersLevelsPanel(QWidget):
             self._save_setup(setup)
             self._refresh_layers()
             self.layers_changed.emit()
+
+    def _apply_layer_empty_filter(self) -> None:
+        hide_empty = bool(getattr(self, "chk_hide_empty_layers", None) and self.chk_hide_empty_layers.isChecked())
+        for i in range(self.list_layers.count()):
+            item = self.list_layers.item(i)
+            if item is None:
+                continue
+            txt = item.text()
+            is_empty = "(0)" in txt or "(0 objs)" in txt
+            item.setHidden(hide_empty and is_empty)
+
+    def _on_layers_context_menu(self, pos: Any) -> None:
+        from PySide6.QtWidgets import QMenu
+
+        item = self.list_layers.itemAt(pos)
+        if item is None:
+            return
+        menu = QMenu(self)
+        act_dup = menu.addAction("Duplicate Layer")
+        act_ren = menu.addAction("Rename Layer")
+        chosen = menu.exec(self.list_layers.mapToGlobal(pos))
+        if chosen == act_dup:
+            self._on_duplicate_layer()
+        elif chosen == act_ren:
+            self._on_rename_layer()
+
+    def _on_duplicate_layer(self) -> None:
+        item = self.list_layers.currentItem()
+        if item is None:
+            return
+        src_name = str(item.data(Qt.ItemDataRole.UserRole) or item.text().split(" (")[0]).strip()
+        new_name = f"{src_name} Copy"
+        self._on_add_layer(custom_name=new_name)
+        self.lbl_ly_feedback.setText(f"✓ Duplicated layer '{src_name}' → '{new_name}'")
 
     def _on_add_layer(self, custom_name: str | None = None) -> LayerRecord | None:
         doc = self._get_doc()

@@ -768,6 +768,27 @@ class WorkspaceRedesignController:
                 cap._toggle_orbit_3d(is_3d)
             return
 
+        # If user is currently in Relief Regions, toggling 2D View / 3D View switches between
+        # clean 2D Clay and interactive rotatable 3D Orbit Clay (without leaving blue nodes on top)!
+        if cur_sec == "Relief Regions" and mode in ("2d", "3d") and hasattr(self, "relief_regions_panel"):
+            is_3d = (mode == "3d")
+            self._show_relief_sculpt_canvas()
+            for btn, chk in (
+                (w.btn_studio_2d, not is_3d),
+                (w.btn_studio_3d, is_3d),
+                (self.btn_studio_split, False),
+                (self.btn_studio_split_v, False),
+            ):
+                btn.blockSignals(True)
+                btn.setChecked(chk)
+                btn.blockSignals(False)
+            if is_3d:
+                self.relief_regions_panel.deselect_all_and_clean_view(switch_to_clay=False)
+                self.relief_regions_panel.set_canvas_view_mode("orbit_3d")
+            else:
+                self.relief_regions_panel.set_canvas_view_mode("clay")
+            return
+
         if mode in ("split", "split_v"):
             self._active_view_mode = mode
             is_vert = (mode == "split_v")
@@ -900,7 +921,11 @@ class WorkspaceRedesignController:
 
     def _on_inspector_section_changed(self, text: str) -> None:
         if text == "Relief Regions" and self.win._current_doc is not None:
+            if hasattr(self.win, "_sync_session_from_doc"):
+                self.win._sync_session_from_doc()
             self._show_relief_sculpt_canvas()
+            self.relief_regions_panel._base_cache.clear()
+            self.relief_regions_panel.load_from_doc()
             self.relief_regions_panel.refresh_live_canvas()
         elif text == "3D Assembly" and self.win._current_doc is not None:
             self._show_assembly_canvas()

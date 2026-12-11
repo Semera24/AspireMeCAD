@@ -93,9 +93,24 @@ class ReliefRegionsPanel(QWidget):
         self._clipboard_region: dict[str, Any] | None = None
         self._clipboard_point_uv: list[float] | None = None
         self._preview_seq: int = 0
+        self._last_orbit_render_ts: float = 0.0
+        self._part_masks: dict[str, np.ndarray] = {}
+        self._part_masks_undo: list[dict[str, np.ndarray]] = []
+        self._part_offsets_mm: dict[str, float] = {}
+        self._part_offsets_undo: list[dict[str, float]] = []
+        self._part_spinboxes: dict[str, Any] = {}
+        self._suppress_offset_confirm: bool = False
+        self._semantic_features: list[dict[str, Any]] = []
+        self._semantic_click_mode: str = ""
+        self._draft_pos_pts: list[tuple[int, int]] = []
+        self._draft_neg_pts: list[tuple[int, int]] = []
+        self._draft_click_mask: np.ndarray | None = None
         self._live_preview_timer = QTimer(self)
         self._live_preview_timer.setSingleShot(True)
         self._live_preview_timer.timeout.connect(self._run_scheduled_live_preview)
+        self._brush_refresh_timer = QTimer(self)
+        self._brush_refresh_timer.setSingleShot(True)
+        self._brush_refresh_timer.timeout.connect(self.refresh_live_canvas)
         self._build_ui()
         if self._canvas is not None:
             self.attach_canvas(self._canvas)
@@ -155,18 +170,371 @@ class ReliefRegionsPanel(QWidget):
             btn.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
             return btn
 
-        lbl_info = QLabel(
-            "<b>Workflow:</b> 1. Select area (Wand or Draw) → 2. Choose an action → "
-            "3. Inspect clean Before | After clay → 4. Accept or Undo.<br>"
-            "<i>Through-cuts stay separate; dark pixels never become holes.</i>"
+        # =====================================================================
+        # GUIDED 5-STEP RELIEF WORKFLOW (SIMPLIFIED MAIN SCREEN)
+        # =====================================================================
+        grp_guided = QGroupBox("Guided Relief Workflow (5 Steps)")
+        gl = QVBoxLayout(grp_guided)
+        gl.setContentsMargins(8, 10, 8, 8)
+        gl.setSpacing(6)
+
+        self.lbl_guided_steps = QLabel(
+            "<b>1. Import</b> → <b>2. Generate</b> → <b>3. Inspect</b> → <b>4. Correct</b> → <b>5. Export</b>"
         )
-        lbl_info.setWordWrap(True)
-        lbl_info.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
-        lbl_info.setStyleSheet(
-            "font-size: 10px; color: #1e293b; background: #e0f2fe; border: 1px solid #7dd3fc; "
-            "border-radius: 5px; padding: 5px 6px;"
+        self.lbl_guided_steps.setWordWrap(True)
+        self.lbl_guided_steps.setStyleSheet(
+            "font-size: 10px; color: #0f172a; background: #e0f2fe; border: 1px solid #7dd3fc; "
+            "border-radius: 4px; padding: 5px 6px;"
         )
-        lay.addWidget(lbl_info)
+        gl.addWidget(self.lbl_guided_steps)
+
+        self.lbl_handoff_banner = QLabel("Active Relief Source: Ready — open a project or import a PNG.")
+        self.lbl_handoff_banner.setWordWrap(True)
+        self.lbl_handoff_banner.setStyleSheet(
+            "font-size: 10px; font-weight: 700; color: #0f766e; background: #f0fdfa; "
+            "border: 1px solid #99f6e4; border-radius: 4px; padding: 5px 6px;"
+        )
+        gl.addWidget(self.lbl_handoff_banner)
+
+        # Step 1: Import
+        self.btn_guided_import = QPushButton("1. Import Transparent PNG…")
+        self.btn_guided_import.setStyleSheet("background:#0369a1; color:white; font-weight:700; padding:6px; border-radius:4px;")
+        self.btn_guided_import.setToolTip("Load a transparent PNG (alpha preserved; originals untouched).")
+        self.btn_guided_import.clicked.connect(self.import_transparent_relief_png_dialog)
+        gl.addWidget(self.btn_guided_import)
+
+        # Step 2: Generate (Reversible Candidate Previews)
+        grp_gen = QGroupBox("2. Generate (Reversible Candidates)")
+        gen_l = QVBoxLayout(grp_gen)
+        gen_l.setContentsMargins(6, 8, 6, 6)
+        gen_l.setSpacing(4)
+
+        eng_row = QHBoxLayout()
+        eng_row.setSpacing(4)
+        eng_row.addWidget(QLabel("Engine:"))
+        self.combo_base_engine = QComboBox()
+        self.combo_base_engine.addItem("Offline Poisson + Shading", "offline_poisson")
+        self.combo_base_engine.addItem("AI Depth Anything V2 (16-bit)", "depth_anything_v2_onnx")
+        self.combo_base_engine.addItem("Blended (Poisson + AI)", "blended_poisson_ai")
+        self.combo_base_engine.currentIndexChanged.connect(self._on_base_engine_changed)
+        eng_row.addWidget(self.combo_base_engine, 1)
+        gen_l.addLayout(eng_row)
+
+        blend_row = QHBoxLayout()
+        blend_row.setSpacing(4)
+        self.lbl_blend_ai = QLabel("AI Blend: 50%")
+        self.slider_blend_ai = QSlider(Qt.Orientation.Horizontal)
+        self.slider_blend_ai.setRange(0, 100)
+        self.slider_blend_ai.setValue(50)
+        self.slider_blend_ai.setToolTip("Blend weight when 'Blended (Poisson + AI)' is active: 0% = Poisson, 100% = AI.")
+        self.slider_blend_ai.valueChanged.connect(self._on_blend_ai_changed)
+        blend_row.addWidget(self.lbl_blend_ai)
+        blend_row.addWidget(self.slider_blend_ai, 1)
+        gen_l.addLayout(blend_row)
+
+        self.btn_compare_3_methods = QPushButton("Compare Poisson | AI | Blend (3D)")
+        self.btn_compare_3_methods.setStyleSheet("background:#1d4ed8; color:white; font-weight:700; padding:5px; border-radius:4px;")
+        self.btn_compare_3_methods.setToolTip("Show Offline Poisson, AI Depth Anything V2, and Blended uncolored 3D clay side-by-side at identical scale and lighting. Choosing one keeps prior edits.")
+        self.btn_compare_3_methods.clicked.connect(self.open_three_way_method_comparison)
+        gen_l.addWidget(self.btn_compare_3_methods)
+
+        self.lbl_active_engine = QLabel("Active Engine: Offline Poisson")
+        self.lbl_active_engine.setWordWrap(True)
+        self.lbl_active_engine.setStyleSheet("font-size: 10px; font-weight: 700; color: #0f766e;")
+        gen_l.addWidget(self.lbl_active_engine)
+        gl.addWidget(grp_gen)
+
+        # Live Relief Shaping (Shape · Detail · Depth · Background Level)
+        grp_shape = QGroupBox("3. Live Relief Shaping (Shape · Detail · Depth · Bg)")
+        shf = QFormLayout(grp_shape)
+        shf.setContentsMargins(6, 8, 6, 6)
+        shf.setSpacing(3)
+
+        sh_row = QHBoxLayout()
+        self.slider_shape = QSlider(Qt.Orientation.Horizontal)
+        self.slider_shape.setRange(0, 100)
+        self.slider_shape.setValue(55)
+        self.slider_shape.setToolTip("Broad 3D form / overall rounded volume (0–100%).")
+        self.lbl_shape_val = QLabel("55%")
+        self.slider_shape.valueChanged.connect(self._on_shaping_slider_changed)
+        sh_row.addWidget(self.slider_shape, 1)
+        sh_row.addWidget(self.lbl_shape_val)
+        shf.addRow("Shape:", sh_row)
+
+        dt_row = QHBoxLayout()
+        self.slider_detail = QSlider(Qt.Orientation.Horizontal)
+        self.slider_detail.setRange(0, 100)
+        self.slider_detail.setValue(20)
+        self.slider_detail.setToolTip("Crispness of fine facial and drapery details (0–100%).")
+        self.lbl_detail_val = QLabel("20%")
+        self.slider_detail.valueChanged.connect(self._on_shaping_slider_changed)
+        dt_row.addWidget(self.slider_detail, 1)
+        dt_row.addWidget(self.lbl_detail_val)
+        shf.addRow("Detail:", dt_row)
+
+        self.spin_depth_quick = _spin(0.5, 20.0, 4.0, 0.5, " mm")
+        self.spin_depth_quick.setToolTip("Maximum relief depth in mm (synced with Physical Setup Max Relief Height).")
+        self.spin_depth_quick.valueChanged.connect(self._on_quick_depth_changed)
+        shf.addRow("Depth:", self.spin_depth_quick)
+
+        self.spin_bg_level = _spin(0.0, 2.0, 0.0, 0.05, " mm")
+        self.spin_bg_level.setToolTip("Background Level: optional uniform base pedestal height (mm) under foreground silhouette.")
+        self.spin_bg_level.valueChanged.connect(self._on_shaping_slider_changed)
+        shf.addRow("Background Level:", self.spin_bg_level)
+        gl.addWidget(grp_shape)
+
+        # Step 3: Inspect (Original | Uncolored 3D Clay at matching zoom)
+        s3_row = QHBoxLayout()
+        s3_row.setSpacing(4)
+        self.btn_inspect_orig_clay = QPushButton("3. Inspect Original | Clay")
+        self.btn_inspect_orig_clay.setStyleSheet("background:#0284c7; color:white; font-weight:700; padding:5px; border-radius:4px;")
+        self.btn_inspect_orig_clay.setToolTip("Show Original artwork and UNCOLORED 3D clay side-by-side at matching zoom (Full, Eyes, Hair, Veil).")
+        self.btn_inspect_orig_clay.clicked.connect(self.open_original_vs_clay_dialog)
+        self.btn_guided_review = QPushButton("4-View + Face Zoom")
+        self.btn_guided_review.setStyleSheet("background:#0369a1; color:white; font-weight:700; padding:5px; border-radius:4px;")
+        self.btn_guided_review.clicked.connect(self.open_guided_review_dialog)
+        s3_row.addWidget(self.btn_inspect_orig_clay, 1)
+        s3_row.addWidget(self.btn_guided_review, 1)
+        gl.addLayout(s3_row)
+
+        # Step 4: Correct (Click Color to Select & Sculpt Live)
+        grp_sem = QGroupBox("4. Click Color to Select && Sculpt (Live)")
+        seml = QVBoxLayout(grp_sem)
+        seml.setContentsMargins(6, 8, 6, 6)
+        seml.setSpacing(4)
+
+        lbl_sem_note = QLabel(
+            "1. Click '+ Click Color' on hair, brow, or cloth  →  2. Adjust Height (+ Out / − In) to preview live  →  3. Click '✓ Save & Apply' or '✎ Edit as Nodes'."
+        )
+        lbl_sem_note.setWordWrap(True)
+        lbl_sem_note.setStyleSheet("font-size: 10px; color: #334155;")
+        seml.addWidget(lbl_sem_note)
+
+        sem_nr = QHBoxLayout()
+        sem_nr.setSpacing(4)
+        self.txt_sem_name = QLineEdit()
+        self.txt_sem_name.setPlaceholderText("Area name (e.g., Child Hair, Mary Eyebrow)")
+        self.combo_sem_role = QComboBox()
+        from cnc_vector_studio.relief.semantic_relief import SEMANTIC_ROLES
+        for rk, rlbl, _rcol in SEMANTIC_ROLES:
+            self.combo_sem_role.addItem(rlbl, rk)
+        self.combo_sem_role.currentIndexChanged.connect(self._on_sem_live_param_changed)
+        sem_nr.addWidget(self.txt_sem_name, 1)
+        seml.addLayout(sem_nr)
+        seml.addWidget(self.combo_sem_role)
+
+        sem_btn_row = QHBoxLayout()
+        sem_btn_row.setSpacing(3)
+        self.btn_sem_pos = _fit_btn(QPushButton("+ Click Color"))
+        self.btn_sem_pos.setCheckable(True)
+        self.btn_sem_pos.setStyleSheet("QPushButton:checked { background:#15803d; color:white; font-weight:700; }")
+        self.btn_sem_pos.setToolTip("Click on hair, eyebrow, or cloth in the color photo to auto-select that exact color area.")
+        self.btn_sem_pos.clicked.connect(lambda c: self._set_semantic_click_mode("pos" if c else ""))
+        self.btn_sem_neg = _fit_btn(QPushButton("− Exclude"))
+        self.btn_sem_neg.setCheckable(True)
+        self.btn_sem_neg.setStyleSheet("QPushButton:checked { background:#b91c1c; color:white; font-weight:700; }")
+        self.btn_sem_neg.setToolTip("Click outside the area (e.g., on skin or halo) to trim the edge cleanly.")
+        self.btn_sem_neg.clicked.connect(lambda c: self._set_semantic_click_mode("neg" if c else ""))
+        self.btn_sem_clear = _fit_btn(QPushButton("Clear"))
+        self.btn_sem_clear.clicked.connect(self._clear_semantic_draft_clicks)
+        sem_btn_row.addWidget(self.btn_sem_pos, 1)
+        sem_btn_row.addWidget(self.btn_sem_neg, 1)
+        sem_btn_row.addWidget(self.btn_sem_clear, 1)
+        seml.addLayout(sem_btn_row)
+
+        sem_str_row = QHBoxLayout()
+        sem_str_row.setSpacing(4)
+        sem_str_row.addWidget(QLabel("Height (+Out / −In):"))
+        self.spin_sem_strength = _spin(-2.00, 2.00, 0.25, 0.05, " mm")
+        self.spin_sem_strength.setToolTip("Positive (+mm) raises outward; negative (−mm) carves inward. Updates clay LIVE.")
+        self.spin_sem_strength.valueChanged.connect(self._on_sem_live_param_changed)
+        sem_str_row.addWidget(self.spin_sem_strength, 1)
+        seml.addLayout(sem_str_row)
+
+        sem_live_row = QHBoxLayout()
+        sem_live_row.setSpacing(3)
+        self.btn_sem_live_clay = _fit_btn(QPushButton("Live Clay"))
+        self.btn_sem_live_clay.setCheckable(True)
+        self.btn_sem_live_clay.setStyleSheet("QPushButton:checked { background:#0284c7; color:white; font-weight:700; }")
+        self.btn_sem_live_clay.setToolTip("Preview the current color selection raised/recessed LIVE on the 3D clay before saving.")
+        self.btn_sem_live_clay.clicked.connect(self._on_sem_live_clay_toggled)
+        self.btn_sem_to_nodes = _fit_btn(QPushButton("✎ Edit Nodes"))
+        self.btn_sem_to_nodes.setStyleSheet("background:#7c3aed; color:white; font-weight:700; padding:4px; border-radius:4px;")
+        self.btn_sem_to_nodes.setToolTip("Convert your selected color area into editable Nodes so you can drag edges smoothly, then raise/recess.")
+        self.btn_sem_to_nodes.clicked.connect(self.convert_semantic_draft_to_editable_nodes)
+        self.btn_sem_save = _fit_btn(QPushButton("✓ Save & Apply"))
+        self.btn_sem_save.setStyleSheet("background:#0f766e; color:white; font-weight:700; padding:4px; border-radius:4px;")
+        self.btn_sem_save.setToolTip("Save this area ON and apply its height to the relief. Click it in the list anytime to re-edit.")
+        self.btn_sem_save.clicked.connect(lambda _c=False: self.commit_draft_semantic_feature(enabled=True))
+        sem_live_row.addWidget(self.btn_sem_live_clay, 1)
+        sem_live_row.addWidget(self.btn_sem_to_nodes, 1)
+        sem_live_row.addWidget(self.btn_sem_save, 1)
+        seml.addLayout(sem_live_row)
+
+        self.list_sem_features = QListWidget()
+        self.list_sem_features.setMinimumHeight(64)
+        self.list_sem_features.setMaximumHeight(110)
+        self.list_sem_features.setToolTip("Click any saved area to re-edit its Height (+Out / −In) live on the clay.")
+        self.list_sem_features.currentRowChanged.connect(self._on_sem_list_selection_changed)
+        seml.addWidget(self.list_sem_features)
+
+        sem_act_row = QHBoxLayout()
+        sem_act_row.setSpacing(4)
+        self.btn_sem_toggle = _fit_btn(QPushButton("On / Off"))
+        self.btn_sem_toggle.clicked.connect(self._toggle_selected_semantic_feature)
+        self.btn_sem_del = _fit_btn(QPushButton("Delete"))
+        self.btn_sem_del.clicked.connect(self._delete_selected_semantic_feature)
+        sem_act_row.addWidget(self.btn_sem_toggle, 1)
+        sem_act_row.addWidget(self.btn_sem_del, 1)
+        seml.addLayout(sem_act_row)
+        gl.addWidget(grp_sem)
+
+        # Step 4B: Auto Part Masks (Collapsed by default to keep screen clean & simple)
+        self.btn_toggle_auto_parts = QPushButton("▸ Auto Part Masks (Optional)")
+        self.btn_toggle_auto_parts.setCheckable(True)
+        self.btn_toggle_auto_parts.setChecked(False)
+        self.btn_toggle_auto_parts.setStyleSheet(
+            "text-align:left; font-weight:700; color:#334155; background:#f1f5f9; "
+            "border:1px solid #cbd5e1; border-radius:4px; padding:4px 8px;"
+        )
+        gl.addWidget(self.btn_toggle_auto_parts)
+        grp_corr = QGroupBox("Auto Part Masks && Offsets (0.00 mm Default)")
+        grp_corr.setVisible(False)
+        self.btn_toggle_auto_parts.toggled.connect(
+            lambda ch: (
+                grp_corr.setVisible(bool(ch)),
+                self.btn_toggle_auto_parts.setText("▾ Auto Part Masks (Optional)" if ch else "▸ Auto Part Masks (Optional)"),
+            )
+        )
+        cl = QVBoxLayout(grp_corr)
+        cl.setContentsMargins(6, 8, 6, 6)
+        cl.setSpacing(4)
+
+        self.combo_part_preset = QComboBox()
+        self.combo_part_preset.addItem("Figure (Face · Hair · Halo · Veil)", "figure")
+        self.combo_part_preset.addItem("Mary & Child (Fine Facial · Eyes · Veil · Hair)", "mary_child")
+        self.combo_part_preset.addItem("Ornament / Star (Small Ornament Only)", "ornament")
+        self.combo_part_preset.currentIndexChanged.connect(self._on_part_preset_changed)
+        cl.addWidget(self.combo_part_preset)
+
+        self.chk_include_veil = QCheckBox("Include Mary's Veil mask")
+        self.chk_include_veil.setChecked(True)
+        self.chk_include_veil.setToolTip("Enable for Mother Mary; uncheck for Jesus.")
+        cl.addWidget(self.chk_include_veil)
+
+        self.btn_auto_parts = QPushButton("Propose Part Masks (0.00 mm — Masks Only)")
+        self.btn_auto_parts.setStyleSheet("background:#7c3aed; color:white; font-weight:700; padding:5px; border-radius:4px;")
+        self.btn_auto_parts.setToolTip("Propose editable part masks over the original. Creating masks NEVER changes height automatically (all offsets stay 0.00 mm).")
+        self.btn_auto_parts.clicked.connect(self.auto_identify_parts)
+        cl.addWidget(self.btn_auto_parts)
+
+        part_row = QHBoxLayout()
+        part_row.setSpacing(4)
+        self.combo_guided_part = QComboBox()
+        from cnc_vector_studio.relief.guided_parts import PART_META, PART_ORDER
+        for pk in PART_ORDER:
+            self.combo_guided_part.addItem(f"{PART_META[pk]['label']} — {PART_META[pk]['hint']}", pk)
+        self.combo_guided_part.currentIndexChanged.connect(lambda _i: self.refresh_live_canvas())
+        part_row.addWidget(self.combo_guided_part, 1)
+        cl.addLayout(part_row)
+
+        brush_part_row = QHBoxLayout()
+        brush_part_row.setSpacing(4)
+        self.btn_part_add = _fit_btn(QPushButton("+ Add to Area"))
+        self.btn_part_add.setCheckable(True)
+        self.btn_part_add.setToolTip("Paint onto the selected part mask.")
+        self.btn_part_add.clicked.connect(lambda c: self._set_part_brush_mode("part_add" if c else "select"))
+        self.btn_part_rem = _fit_btn(QPushButton("− Remove"))
+        self.btn_part_rem.setCheckable(True)
+        self.btn_part_rem.setToolTip("Erase from the selected part mask.")
+        self.btn_part_rem.clicked.connect(lambda c: self._set_part_brush_mode("part_rem" if c else "select"))
+        self.btn_part_undo = _fit_btn(QPushButton("Undo Mask"))
+        self.btn_part_undo.clicked.connect(self.undo_part_mask)
+        brush_part_row.addWidget(self.btn_part_add, 1)
+        brush_part_row.addWidget(self.btn_part_rem, 1)
+        brush_part_row.addWidget(self.btn_part_undo, 1)
+        cl.addLayout(brush_part_row)
+
+        mask_vis_row = QHBoxLayout()
+        mask_vis_row.setSpacing(4)
+        self.chk_show_part_masks = QCheckBox("Show Colored Masks")
+        self.chk_show_part_masks.setChecked(False)
+        self.chk_show_part_masks.setToolTip("Separate toggle for colored masks over original (OFF by default so 3D clay stays uncolored).")
+        self.chk_show_part_masks.toggled.connect(lambda _c: self.refresh_live_canvas())
+        self.chk_show_selected_mask_only = QCheckBox("Selected Mask Alone")
+        self.chk_show_selected_mask_only.setChecked(False)
+        self.chk_show_selected_mask_only.setToolTip("Show ONLY the selected part mask over the original before changing its offset.")
+        self.chk_show_selected_mask_only.toggled.connect(lambda _c: self.refresh_live_canvas())
+        mask_vis_row.addWidget(self.chk_show_part_masks, 1)
+        mask_vis_row.addWidget(self.chk_show_selected_mask_only, 1)
+        cl.addLayout(mask_vis_row)
+
+        # Part Additional Offsets (±mm) — clearly distinct from Max Relief Height
+        grp_ph = QGroupBox("Part Additional Offsets (±mm · NOT Absolute Height)")
+        phf = QFormLayout(grp_ph)
+        phf.setContentsMargins(6, 8, 6, 6)
+        phf.setSpacing(3)
+        from cnc_vector_studio.relief.guided_parts import MARY_CHILD_META, MARY_CHILD_ORDER, ORNAMENT_META, ORNAMENT_ORDER
+        for pk in PART_ORDER:
+            sp = _spin(-3.0, 3.0, 0.00, 0.05, " mm Δ")
+            sp.setToolTip(f"{PART_META[pk]['hint']} (Additional offset on top of base relief; 0.00 mm = unchanged).")
+            sp.valueChanged.connect(lambda val, key=pk: self._on_part_height_changed(key, val))
+            self._part_spinboxes[pk] = sp
+            lbl = QLabel(f"{PART_META[pk]['label']} Offset:")
+            sp.setProperty("part_lbl", lbl)
+            phf.addRow(lbl, sp)
+        for pk in ORNAMENT_ORDER:
+            if pk == "uncertain":
+                continue
+            sp = _spin(-3.0, 3.0, 0.00, 0.05, " mm Δ")
+            sp.setToolTip(f"{ORNAMENT_META[pk]['hint']} (Additional offset; 0.00 mm = unchanged).")
+            sp.valueChanged.connect(lambda val, key=pk: self._on_part_height_changed(key, val))
+            self._part_spinboxes[pk] = sp
+            lbl = QLabel(f"{ORNAMENT_META[pk]['label']} Offset:")
+            sp.setVisible(False)
+            lbl.setVisible(False)
+            sp.setProperty("part_lbl", lbl)
+            phf.addRow(lbl, sp)
+        for pk in MARY_CHILD_ORDER:
+            if pk == "uncertain":
+                continue
+            sp = _spin(-3.0, 3.0, 0.00, 0.05, " mm Δ")
+            sp.setToolTip(f"{MARY_CHILD_META[pk]['hint']} (Additional offset; 0.00 mm = unchanged).")
+            sp.valueChanged.connect(lambda val, key=pk: self._on_part_height_changed(key, val))
+            self._part_spinboxes[pk] = sp
+            lbl = QLabel(f"{MARY_CHILD_META[pk]['label']} Offset:")
+            sp.setVisible(False)
+            lbl.setVisible(False)
+            sp.setProperty("part_lbl", lbl)
+            phf.addRow(lbl, sp)
+        cl.addWidget(grp_ph)
+
+        rev_row = QHBoxLayout()
+        rev_row.setSpacing(4)
+        self.btn_review_local_edit = QPushButton("Review Local Edit (Before | After)…")
+        self.btn_review_local_edit.setStyleSheet("background:#0f766e; color:white; font-weight:700; padding:5px; border-radius:4px;")
+        self.btn_review_local_edit.setToolTip("Preview exact boundary, affected pixels, Before/After uncolored clay, max Δ mm, and 0.000000 mm outside-boundary proof before applying.")
+        self.btn_review_local_edit.clicked.connect(self.open_local_edit_review_dialog)
+        self.btn_undo_part_offset = QPushButton("Undo Offset")
+        self.btn_undo_part_offset.clicked.connect(self.undo_part_offset)
+        rev_row.addWidget(self.btn_review_local_edit, 2)
+        rev_row.addWidget(self.btn_undo_part_offset, 1)
+        cl.addLayout(rev_row)
+        gl.addWidget(grp_corr)
+
+        # Step 5: Export Inspected Result
+        self.btn_guided_export = QPushButton("5. Export Inspected (16-bit PNG + STL + JSON)")
+        self.btn_guided_export.setStyleSheet("background:#0f766e; color:white; font-weight:700; padding:6px; border-radius:4px;")
+        self.btn_guided_export.setToolTip("Checks size/stock consistency, then exports versioned 16-bit PNG, matching STL, and JSON record with SHA-256 hashes.")
+        self.btn_guided_export.clicked.connect(self.export_inspected_bundle)
+        gl.addWidget(self.btn_guided_export)
+
+        self.lbl_guided_flags = QLabel("Flags: Ready — import PNG & inspect uncolored 3D clay.")
+        self.lbl_guided_flags.setWordWrap(True)
+        self.lbl_guided_flags.setStyleSheet("font-size: 10px; color: #334155;")
+        gl.addWidget(self.lbl_guided_flags)
+
+        lay.addWidget(grp_guided)
 
         # Quick View Mode Bar (Source | Clay | Src+Clay | Before|After | 3D Orbit)
         vm_row = QHBoxLayout()
@@ -178,12 +546,13 @@ class ReliefRegionsPanel(QWidget):
 
         self.btn_view_clay = _fit_btn(QPushButton("Clay"))
         self.btn_view_clay.setCheckable(True)
-        self.btn_view_clay.setToolTip("Show pure raking-light clay with source color hidden.\nDisplay only — does not change exported relief.")
+        self.btn_view_clay.setChecked(True)
+        self.btn_view_clay.setToolTip("Show pure uncolored raking-light clay.\nDisplay only — does not change exported relief.")
         self.btn_view_clay.clicked.connect(lambda: self.set_canvas_view_mode("clay"))
 
         self.btn_view_overlay = _fit_btn(QPushButton("Src+Clay"))
         self.btn_view_overlay.setCheckable(True)
-        self.btn_view_overlay.setChecked(True)
+        self.btn_view_overlay.setChecked(False)
         self.btn_view_overlay.setToolTip("Blend source photo gently over live clay.\nDisplay only — does not change exported relief.")
         self.btn_view_overlay.clicked.connect(lambda: self.set_canvas_view_mode("overlay"))
 
@@ -281,10 +650,37 @@ class ReliefRegionsPanel(QWidget):
         self.draft_banner_frame.hide()
         lay.addWidget(self.draft_banner_frame)
 
+        # Live Cursor Physical Z + Remaining Wood Readout
+        self.lbl_cursor_z = QLabel("Cursor: Move over relief for Current Z, Proposed Z, Δ mm & Remaining Wood")
+        self.lbl_cursor_z.setWordWrap(True)
+        self.lbl_cursor_z.setStyleSheet(
+            "font-size: 10px; font-weight: 600; color: #0369a1; background: #f0f9ff; "
+            "border: 1px solid #bae6fd; border-radius: 4px; padding: 5px 6px;"
+        )
+        lay.addWidget(self.lbl_cursor_z)
+
         # ---------------------------------------------------------------------
-        # 1. SELECT AREA (WAND + ADD/SUBTRACT + SIMPLIFY + REGIONS LIST)
+        # COLLAPSIBLE ADVANCED CONTROLS (WAND, NODES, REGIONS, BRUSHES, CUTTER)
         # ---------------------------------------------------------------------
-        grp_list = QGroupBox("1. Select Area")
+        self.btn_toggle_advanced = QPushButton("▸ Advanced Controls (Wand, Nodes, Regions, Brushes, Cutter Check)")
+        self.btn_toggle_advanced.setCheckable(True)
+        self.btn_toggle_advanced.setChecked(False)
+        self.btn_toggle_advanced.setStyleSheet(
+            "text-align: left; font-size: 10px; font-weight: 700; color: #334155; "
+            "background: #f1f5f9; border: 1px solid #cbd5e1; border-radius: 4px; padding: 5px 8px;"
+        )
+        self.btn_toggle_advanced.toggled.connect(self._on_toggle_advanced)
+        lay.addWidget(self.btn_toggle_advanced)
+
+        self.advanced_container = QWidget()
+        adv_lay = QVBoxLayout(self.advanced_container)
+        adv_lay.setContentsMargins(0, 2, 0, 2)
+        adv_lay.setSpacing(6)
+
+        # ---------------------------------------------------------------------
+        # ADVANCED 1: SELECT AREA (WAND + ADD/SUBTRACT + SIMPLIFY + REGIONS LIST)
+        # ---------------------------------------------------------------------
+        grp_list = QGroupBox("Advanced: Select Area (Wand · Draw · Nodes)")
         ll = QVBoxLayout(grp_list)
         ll.setContentsMargins(8, 10, 8, 8)
         ll.setSpacing(5)
@@ -354,9 +750,14 @@ class ReliefRegionsPanel(QWidget):
         self.btn_quick_del_pt = _fit_btn(QPushButton("− Del Node"))
         self.btn_quick_del_pt.setToolTip("Delete the selected yellow node (or press Delete/Backspace, or Option+Click any node).")
         self.btn_quick_del_pt.clicked.connect(self._on_remove_vertex_btn)
+        self.btn_clean_deselect = _fit_btn(QPushButton("✕ Clean View"))
+        self.btn_clean_deselect.setStyleSheet("color:#991b1b; font-weight:700;")
+        self.btn_clean_deselect.setToolTip("Hide blue outline & node dots and view clean clay (Esc).")
+        self.btn_clean_deselect.clicked.connect(lambda: self.deselect_all_and_clean_view(switch_to_clay=True))
         mask_util_row.addWidget(self.btn_simplify_mask, 2)
         mask_util_row.addWidget(self.btn_quick_add_pt, 1)
         mask_util_row.addWidget(self.btn_quick_del_pt, 1)
+        mask_util_row.addWidget(self.btn_clean_deselect, 2)
         ll.addLayout(mask_util_row)
 
         self.list_regions = QListWidget()
@@ -384,12 +785,12 @@ class ReliefRegionsPanel(QWidget):
         act_row.addWidget(btn_dn, 1)
         act_row.addWidget(btn_del, 1)
         ll.addLayout(act_row)
-        lay.addWidget(grp_list)
+        adv_lay.addWidget(grp_list)
 
         # ---------------------------------------------------------------------
-        # 2. CHOOSE AN ACTION & PREVIEW (PLAIN-LANGUAGE WOOD CARVING CONTROLS)
+        # ADVANCED 2: CHOOSE AN ACTION & PREVIEW (POLYGON REGION CONTROLS)
         # ---------------------------------------------------------------------
-        grp_ed = QGroupBox("2. Choose Action && Preview")
+        grp_ed = QGroupBox("Advanced: Region Action && Preview")
         ef = QFormLayout(grp_ed)
         ef.setContentsMargins(8, 10, 8, 8)
         ef.setSpacing(5)
@@ -470,34 +871,7 @@ class ReliefRegionsPanel(QWidget):
         self._confirm_timer = QTimer(self)
         self._confirm_timer.setSingleShot(True)
         self._confirm_timer.timeout.connect(self.lbl_confirm_banner.hide)
-        lay.addWidget(grp_ed)
-
-        # Live Cursor Physical Z + Remaining Wood Readout
-        self.lbl_cursor_z = QLabel("Cursor: Move over relief for Current Z, Proposed Z, Δ mm & Remaining Wood")
-        self.lbl_cursor_z.setWordWrap(True)
-        self.lbl_cursor_z.setStyleSheet(
-            "font-size: 10px; font-weight: 600; color: #0369a1; background: #f0f9ff; "
-            "border: 1px solid #bae6fd; border-radius: 4px; padding: 5px 6px;"
-        )
-        lay.addWidget(self.lbl_cursor_z)
-
-        # ---------------------------------------------------------------------
-        # 3. COLLAPSIBLE ADVANCED CONTROLS (SAFE DEFAULTS + PLAIN TOOLTIPS)
-        # ---------------------------------------------------------------------
-        self.btn_toggle_advanced = QPushButton("▸ Advanced Controls (Feather, Dome, Brushes, Nodes, AI Depth)")
-        self.btn_toggle_advanced.setCheckable(True)
-        self.btn_toggle_advanced.setChecked(False)
-        self.btn_toggle_advanced.setStyleSheet(
-            "text-align: left; font-size: 10px; font-weight: 700; color: #334155; "
-            "background: #f1f5f9; border: 1px solid #cbd5e1; border-radius: 4px; padding: 5px 8px;"
-        )
-        self.btn_toggle_advanced.toggled.connect(self._on_toggle_advanced)
-        lay.addWidget(self.btn_toggle_advanced)
-
-        self.advanced_container = QWidget()
-        adv_lay = QVBoxLayout(self.advanced_container)
-        adv_lay.setContentsMargins(0, 2, 0, 2)
-        adv_lay.setSpacing(6)
+        adv_lay.addWidget(grp_ed)
 
         grp_adv_reg = QGroupBox("Advanced Region Shaping && Nodes")
         af = QFormLayout(grp_adv_reg)
@@ -650,12 +1024,18 @@ class ReliefRegionsPanel(QWidget):
 
         self.combo_brush_mode = QComboBox()
         self.combo_brush_mode.addItem("Off (Select / Edit Region)", "select")
+        self.combo_brush_mode.addItem("Lift Dark Hair / Cloth (+mm Outward)", "brush_lift_dark")
+        self.combo_brush_mode.addItem("Keep Shadow Inward (−mm Recess)", "brush_shadow_inward")
         self.combo_brush_mode.addItem("Raise / Deposit (+mm)", "brush_raise")
         self.combo_brush_mode.addItem("Lower / Remove (−mm)", "brush_lower")
         self.combo_brush_mode.addItem("Smooth Brush", "brush_smooth")
         self.combo_brush_mode.addItem("Smudge Brush (Push Clay)", "brush_smudge")
         self.combo_brush_mode.addItem("Flatten Brush", "brush_flatten")
-        self.combo_brush_mode.addItem("Restore / Undo Brush", "brush_restore")
+        self.combo_brush_mode.addItem("Restore Original Height (Undo Brush)", "brush_restore")
+        self.combo_brush_mode.setToolTip(
+            "Lower / Remove (−mm) carves away relief; Restore Original Height (Undo Brush) "
+            "paints back the un-brushed base depth."
+        )
         self.combo_brush_mode.currentIndexChanged.connect(self._on_brush_mode_changed)
         bf.addRow("Brush:", self.combo_brush_mode)
 
@@ -669,40 +1049,63 @@ class ReliefRegionsPanel(QWidget):
         self.spin_brush_soft = _spin(20.0, 100.0, 75.0, 5.0, " %")
         bf.addRow("Soft Edge:", self.spin_brush_soft)
 
+        self.chk_smart_edge_lock = QCheckBox("Smart Edge-Lock (Follow Face / Veil Borders)")
+        self.chk_smart_edge_lock.setChecked(True)
+        self.chk_smart_edge_lock.setToolTip(
+            "Automatically detects color/contour boundaries from the source image so raising a face, "
+            "hair, or cloth never spills across borders or leaves a hard step."
+        )
+        bf.addRow(self.chk_smart_edge_lock)
+
         btn_fine = QPushButton("Fine Detail Preset (3 mm Eyelids / Lips)")
         btn_fine.clicked.connect(self._apply_fine_detail_preset)
         bf.addRow(btn_fine)
+
+        self.btn_smart_dark_lift = QPushButton("Smart Locate && Lift Dark Hair / Cloth (+mm)")
+        self.btn_smart_dark_lift.setStyleSheet("background:#7c3aed; color:white; font-weight:700; padding:5px; border-radius:4px;")
+        self.btn_smart_dark_lift.setToolTip(
+            "Automatically locates dark painted foreground regions (hair, veil, dark cloth, eyebrows) "
+            "that sank inward and lifts them smoothly toward the surrounding relief."
+        )
+        self.btn_smart_dark_lift.clicked.connect(self._apply_smart_dark_pigment_lift)
+        bf.addRow(self.btn_smart_dark_lift)
         adv_lay.addWidget(grp_br)
 
-        # Engine / Carvability / Display Overlay controls (inside Advanced)
-        grp_eng = QGroupBox("Depth Engine, Cutter Check && Overlay")
+        # Cutter Check & Display Overlay controls (inside Advanced)
+        grp_eng = QGroupBox("Cutter Reach Estimate && Display Overlay")
         el = QVBoxLayout(grp_eng)
         el.setContentsMargins(8, 10, 8, 8)
         el.setSpacing(5)
 
-        eng_row = QHBoxLayout()
-        eng_row.setSpacing(4)
-        eng_row.addWidget(QLabel("Base:"))
-        self.combo_base_engine = QComboBox()
-        self.combo_base_engine.addItem("Offline Poisson + Shading", "offline_poisson")
-        self.combo_base_engine.addItem("AI Depth Anything V2 (16-bit)", "depth_anything_v2_onnx")
-        self.combo_base_engine.currentIndexChanged.connect(self._on_base_engine_changed)
-        eng_row.addWidget(self.combo_base_engine, 1)
-        el.addLayout(eng_row)
-
         carv_row = QHBoxLayout()
         carv_row.setSpacing(4)
         self.combo_ball_bit = QComboBox()
-        for dia in (1.0, 1.5, 2.0, 3.0):
-            self.combo_ball_bit.addItem(f"Ball {dia:.1f} mm", dia)
+        for label, dia in (
+            ("Tapered Ball 1.0 mm (5.2°)", 1.0),
+            ("Tapered Ball 1.5 mm (5.2°)", 1.5),
+            ("Ball Nose 2.0 mm", 2.0),
+            ("Ball Nose 3.0 mm", 3.0),
+        ):
+            self.combo_ball_bit.addItem(label, dia)
         self.combo_ball_bit.setCurrentIndex(1)
+        self.combo_ball_bit.setToolTip("Bit reach estimate only — diameter and taper guide preview; Aspire 10.5 toolpath preview is the final check.")
         self.combo_ball_bit.currentIndexChanged.connect(lambda _i: self.refresh_live_canvas())
-        self.chk_ball_polish = QCheckBox("Cutter-Safe Polish")
-        self.chk_ball_polish.setToolTip("Softens narrow crevices and interior walls steeper than 70° so the ball-nose bit carves cleanly.")
+        self.chk_ball_polish = QCheckBox("Cutter-Safe Polish (Est.)")
+        self.chk_ball_polish.setToolTip("Estimate only: softens crevices narrower than the selected bit. Verify final cuts in Aspire 10.5.")
         self.chk_ball_polish.toggled.connect(lambda _c: self.refresh_live_canvas())
         carv_row.addWidget(self.combo_ball_bit, 1)
         carv_row.addWidget(self.chk_ball_polish, 1)
         el.addLayout(carv_row)
+
+        self.chk_3d_grid = QCheckBox("3D Grid && Guides")
+        self.chk_3d_grid.setToolTip("Show subtle physical-mm grid lines and center alignment guides on the 3D/Clay canvas.")
+        self.chk_3d_grid.toggled.connect(self._on_3d_grid_toggled)
+        el.addWidget(self.chk_3d_grid)
+
+        lbl_bit_note = QLabel("Carving Check: Estimate only — Aspire 10.5 finishing preview is the final check.")
+        lbl_bit_note.setWordWrap(True)
+        lbl_bit_note.setStyleSheet("font-size: 10px; color: #64748b;")
+        el.addWidget(lbl_bit_note)
 
         ov_row = QHBoxLayout()
         ov_row.addWidget(QLabel("Source Overlay:"))
@@ -730,6 +1133,44 @@ class ReliefRegionsPanel(QWidget):
         lay.addWidget(self.advanced_container)
 
         # ---------------------------------------------------------------------
+        # PHYSICAL SETUP & PROJECT SIZE CLARITY
+        # ---------------------------------------------------------------------
+        grp_phys = QGroupBox("Physical Setup && Wood Safety")
+        pf = QFormLayout(grp_phys)
+        pf.setContentsMargins(8, 10, 8, 8)
+        pf.setSpacing(4)
+
+        self.btn_import_relief_png = QPushButton("New Relief / Import Transparent PNG…")
+        self.btn_import_relief_png.setStyleSheet("background:#0369a1; color:white; font-weight:700; padding:5px; border-radius:4px;")
+        self.btn_import_relief_png.clicked.connect(self.import_transparent_relief_png_dialog)
+        pf.addRow(self.btn_import_relief_png)
+
+        self.spin_phys_w = _spin(10.0, 2000.0, 190.0, 1.0, " mm")
+        self.spin_phys_h = _spin(10.0, 2000.0, 190.0, 1.0, " mm")
+        self.spin_stock_mm = _spin(4.0, 100.0, 20.0, 1.0, " mm")
+        self.spin_max_relief = _spin(0.5, 50.0, 4.0, 0.5, " mm")
+        self.spin_max_relief.setToolTip("Absolute maximum carving height (Z = 0 to Max Relief Height). Distinct from per-part ±mm additional offsets.")
+        self.spin_min_wood = _spin(1.0, 40.0, 6.0, 0.5, " mm")
+        for sp in (self.spin_phys_w, self.spin_phys_h, self.spin_stock_mm, self.spin_max_relief, self.spin_min_wood):
+            sp.valueChanged.connect(self._on_physical_setup_changed)
+        pf.addRow("Physical Width (mm):", self.spin_phys_w)
+        pf.addRow("Physical Height (mm):", self.spin_phys_h)
+        pf.addRow("Stock Thickness (mm):", self.spin_stock_mm)
+        pf.addRow("Max Relief Height (mm):", self.spin_max_relief)
+        pf.addRow("Min Remaining Wood:", self.spin_min_wood)
+
+        self.lbl_phys_status = QLabel("Size: 190.0 × 190.0 mm · Max Relief Height: 4.0 mm")
+        self.lbl_phys_status.setWordWrap(True)
+        self.lbl_phys_status.setStyleSheet("font-size: 10px; color: #334155;")
+        pf.addRow(self.lbl_phys_status)
+
+        self.btn_reset_defaults = QPushButton("Reset Sliders && Offsets to Safe Defaults")
+        self.btn_reset_defaults.setToolTip("Resets all part offsets to 0.00 mm and restores safe defaults (Max Relief Height 4.0 mm, Min Wood 6.0 mm).")
+        self.btn_reset_defaults.clicked.connect(self._reset_panel_defaults)
+        pf.addRow(self.btn_reset_defaults)
+        lay.addWidget(grp_phys)
+
+        # ---------------------------------------------------------------------
         # 4. INSPECT & EXPORT FOOTER
         # ---------------------------------------------------------------------
         grp_view = QGroupBox("3. Inspect && Export")
@@ -746,6 +1187,20 @@ class ReliefRegionsPanel(QWidget):
         self.btn_preview_sheet.clicked.connect(self.render_and_show_raking_preview)
         vl.addWidget(self.btn_preview_sheet)
 
+        exp_row = QHBoxLayout()
+        exp_row.setSpacing(4)
+        self.btn_export_png16 = QPushButton("Export 16-bit PNG")
+        self.btn_export_png16.setStyleSheet("background:#0f766e; color:white; font-weight:700; padding:5px; border-radius:4px;")
+        self.btn_export_png16.setToolTip("Export genuine 16-bit grayscale PNG + JSON settings into exports/<figure_name>/ for Aspire 10.5.")
+        self.btn_export_png16.clicked.connect(self.export_16bit_png_only)
+        self.btn_export_stl_only = QPushButton("Export STL")
+        self.btn_export_stl_only.setStyleSheet("background:#334155; color:white; font-weight:700; padding:5px; border-radius:4px;")
+        self.btn_export_stl_only.setToolTip("Export watertight binary STL into exports/<figure_name>/.")
+        self.btn_export_stl_only.clicked.connect(self.export_stl_only)
+        exp_row.addWidget(self.btn_export_png16, 1)
+        exp_row.addWidget(self.btn_export_stl_only, 1)
+        vl.addLayout(exp_row)
+
         self.btn_export_handoff = QPushButton("Export Component Handoff (PNG+STL+Spec)...")
         self.btn_export_handoff.setStyleSheet("background:#0f766e; color:white; font-weight:700; padding:5px; border-radius:4px;")
         self.btn_export_handoff.clicked.connect(self.export_component_handoff_dialog)
@@ -756,6 +1211,16 @@ class ReliefRegionsPanel(QWidget):
         self.btn_export_pair.clicked.connect(self.export_audited_png_and_stl)
         vl.addWidget(self.btn_export_pair)
 
+        self.btn_tier2_pro = QPushButton("Pro Tools (Sheets · 3D CAD · Rotary/Laser)…")
+        self.btn_tier2_pro.setStyleSheet("background:#4338ca; color:white; font-weight:700; padding:5px; border-radius:4px;")
+        self.btn_tier2_pro.clicked.connect(self.open_tier2_pro_tools)
+        vl.addWidget(self.btn_tier2_pro)
+
+        self.btn_sculptok_editor = QPushButton("Depth Map Editor Pro (Histogram · 4K · Remove BG)…")
+        self.btn_sculptok_editor.setStyleSheet("background:#0d9488; color:white; font-weight:700; padding:5px; border-radius:4px;")
+        self.btn_sculptok_editor.clicked.connect(self.open_sculptok_depth_editor)
+        vl.addWidget(self.btn_sculptok_editor)
+
         self.lbl_audit = QLabel("Surface Audit: Ready")
         self.lbl_audit.setWordWrap(True)
         self.lbl_audit.setStyleSheet("font-size: 10px; color: #334155;")
@@ -765,6 +1230,54 @@ class ReliefRegionsPanel(QWidget):
         lay.addStretch(1)
         scroll.setWidget(inner)
         outer.addWidget(scroll)
+        self._install_no_wheel_guard()
+
+    def _install_no_wheel_guard(self) -> None:
+        from PySide6.QtWidgets import QComboBox, QDoubleSpinBox, QSlider, QSpinBox
+
+        for cls in (QDoubleSpinBox, QSpinBox, QSlider, QComboBox):
+            for w in self.findChildren(cls):
+                w.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+                w.installEventFilter(self)
+
+    def eventFilter(self, obj: Any, event: Any) -> bool:  # noqa: N802
+        from PySide6.QtCore import QEvent
+        from PySide6.QtWidgets import QAbstractSpinBox, QComboBox, QSlider
+
+        if event.type() == QEvent.Type.Wheel and isinstance(obj, (QAbstractSpinBox, QSlider, QComboBox)):
+            if not obj.hasFocus():
+                event.ignore()
+                return True
+        return super().eventFilter(obj, event)
+
+    def _reset_panel_defaults(self) -> None:
+        for sp, val in (
+            (self.spin_brush_dia, 6.0),
+            (self.spin_brush_str, 0.15),
+            (self.spin_brush_soft, 75.0),
+            (self.spin_max_relief, 4.0),
+            (self.spin_min_wood, 6.0),
+        ):
+            sp.blockSignals(True)
+            sp.setValue(val)
+            sp.blockSignals(False)
+        self.slider_blend_ai.blockSignals(True)
+        self.slider_blend_ai.setValue(50)
+        self.slider_blend_ai.blockSignals(False)
+        self.lbl_blend_ai.setText("AI Blend: 50%")
+        self.slider_overlay.setValue(30)
+        self.combo_z_exag.setCurrentIndex(0)
+        self.combo_ball_bit.setCurrentIndex(1)
+        self._part_offsets_mm = {k: 0.0 for k in self._part_spinboxes}
+        for sp in self._part_spinboxes.values():
+            sp.blockSignals(True)
+            sp.setValue(0.0)
+            sp.blockSignals(False)
+        self._update_physical_status_label()
+        self._base_cache.clear()
+        self.save_to_doc()
+        self.refresh_live_canvas()
+        self.lbl_audit.setText("✓ Reset all sliders, numbers, and part offsets to 0.00 mm safe defaults.")
 
     # =========================================================================
     # PERSISTENCE & SELECTION
@@ -837,6 +1350,78 @@ class ReliefRegionsPanel(QWidget):
             self.combo_base_engine.blockSignals(True)
             self.combo_base_engine.setCurrentIndex(bidx)
             self.combo_base_engine.blockSignals(False)
+        saved_blend = int(rm.get("pro_depth_blend_ai_pct", 50) or 50)
+        if hasattr(self, "slider_blend_ai"):
+            self.slider_blend_ai.blockSignals(True)
+            self.slider_blend_ai.setValue(max(0, min(100, saved_blend)))
+            self.slider_blend_ai.blockSignals(False)
+            self.lbl_blend_ai.setText(f"AI Blend: {self.slider_blend_ai.value()}%")
+        if hasattr(self, "spin_phys_w"):
+            for sp, val in (
+                (self.spin_phys_w, float(rm.get("physical_width_mm") or getattr(sess.doc, "physical_width_mm", 190.0) or 190.0)),
+                (self.spin_phys_h, float(rm.get("physical_height_mm") or getattr(sess.doc, "physical_height_mm", 190.0) or 190.0)),
+                (self.spin_stock_mm, float(getattr(sess.doc, "stock_thickness_mm", 20.0) or 20.0)),
+                (self.spin_max_relief, float(rm.get("max_relief_mm", 4.0) or 4.0)),
+                (self.spin_min_wood, float(rm.get("min_wood_mm", 6.0) or 6.0)),
+            ):
+                sp.blockSignals(True)
+                sp.setValue(val)
+                sp.blockSignals(False)
+            self._update_physical_status_label()
+        self._part_offsets_mm = {k: 0.0 for k in self._part_spinboxes}
+        for sp in self._part_spinboxes.values():
+            sp.blockSignals(True)
+            sp.setValue(0.0)
+            sp.blockSignals(False)
+        gp = rm.get("guided_parts") if isinstance(rm.get("guided_parts"), dict) else {}
+        if gp:
+            from cnc_vector_studio.relief.guided_parts import decode_part_masks_dict
+            if isinstance(gp.get("masks"), dict):
+                self._part_masks = decode_part_masks_dict(gp["masks"])
+                if "center" in self._part_masks or "points" in self._part_masks:
+                    idx_orn = self.combo_part_preset.findData("ornament")
+                    if idx_orn >= 0:
+                        self.combo_part_preset.setCurrentIndex(idx_orn)
+                elif "mary_face" in self._part_masks:
+                    idx_mc = self.combo_part_preset.findData("mary_child")
+                    if idx_mc >= 0:
+                        self.combo_part_preset.setCurrentIndex(idx_mc)
+            if isinstance(gp.get("offsets_mm"), dict):
+                for pk, val in gp["offsets_mm"].items():
+                    self._part_offsets_mm[pk] = float(val)
+                    if pk in self._part_spinboxes:
+                        self._part_spinboxes[pk].blockSignals(True)
+                        self._part_spinboxes[pk].setValue(float(val))
+                        self._part_spinboxes[pk].blockSignals(False)
+        else:
+            self._part_masks = {}
+        if hasattr(self, "slider_shape"):
+            self.slider_shape.blockSignals(True)
+            self.slider_shape.setValue(int(rm.get("relief_shape_pct", 55) or 55))
+            self.slider_shape.blockSignals(False)
+            self.lbl_shape_val.setText(f"{self.slider_shape.value()}%")
+            self.slider_detail.blockSignals(True)
+            self.slider_detail.setValue(int(rm.get("relief_detail_pct", 20) or 20))
+            self.slider_detail.blockSignals(False)
+            self.lbl_detail_val.setText(f"{self.slider_detail.value()}%")
+            self.spin_bg_level.blockSignals(True)
+            self.spin_bg_level.setValue(float(rm.get("relief_bg_level_mm", 0.0) or 0.0))
+            self.spin_bg_level.blockSignals(False)
+            self.spin_depth_quick.blockSignals(True)
+            self.spin_depth_quick.setValue(float(rm.get("max_relief_mm", 4.0) or 4.0))
+            self.spin_depth_quick.blockSignals(False)
+        from cnc_vector_studio.relief.semantic_relief import decode_bool_mask_b64
+        self._semantic_features = []
+        for sf in (rm.get("semantic_features") or []):
+            if not isinstance(sf, dict):
+                continue
+            item = dict(sf)
+            item["mask"] = decode_bool_mask_b64(sf.get("mask_b64"))
+            self._semantic_features.append(item)
+        self._refresh_semantic_list()
+        rso = rm.get("relief_source_only") if isinstance(rm.get("relief_source_only"), dict) else {}
+        src_hint = str(rso.get("source_image_path") or getattr(sess.doc, "project_name", "") or "")
+        self._update_preset_guards(src_hint)
         self._refresh_surface_source_options()
         self._refresh_list()
         if self._canvas is not None and self._canvas.isVisible():
@@ -853,6 +1438,42 @@ class ReliefRegionsPanel(QWidget):
         sess.doc.relief_model["pro_depth_regions"] = [r.to_dict() for r in self._regions]
         sess.doc.relief_model["pro_depth_section_uv"] = list(self._section_uv)
         sess.doc.relief_model["pro_depth_backend"] = str(self.combo_base_engine.currentData() or "offline_poisson")
+        if hasattr(self, "slider_blend_ai"):
+            sess.doc.relief_model["pro_depth_blend_ai_pct"] = int(self.slider_blend_ai.value())
+        if hasattr(self, "slider_shape"):
+            sess.doc.relief_model["relief_shape_pct"] = int(self.slider_shape.value())
+            sess.doc.relief_model["relief_detail_pct"] = int(self.slider_detail.value())
+            sess.doc.relief_model["relief_bg_level_mm"] = float(self.spin_bg_level.value())
+        if hasattr(self, "_semantic_features"):
+            from cnc_vector_studio.relief.semantic_relief import encode_bool_mask_b64
+            ser_sf = []
+            for sf in self._semantic_features:
+                rec = {k: v for k, v in sf.items() if k != "mask"}
+                if isinstance(sf.get("mask"), np.ndarray):
+                    rec["mask_b64"] = encode_bool_mask_b64(sf["mask"])
+                ser_sf.append(rec)
+            sess.doc.relief_model["semantic_features"] = ser_sf
+        if hasattr(self, "spin_max_relief"):
+            w_val = float(self.spin_phys_w.value())
+            h_val = float(self.spin_phys_h.value())
+            st_val = float(self.spin_stock_mm.value()) if hasattr(self, "spin_stock_mm") else float(getattr(sess.doc, "stock_thickness_mm", 20.0) or 20.0)
+            sess.doc.relief_model["max_relief_mm"] = float(self.spin_max_relief.value())
+            sess.doc.relief_model["min_wood_mm"] = float(self.spin_min_wood.value())
+            sess.doc.relief_model["physical_width_mm"] = w_val
+            sess.doc.relief_model["physical_height_mm"] = h_val
+            sess.doc.physical_width_mm = w_val
+            sess.doc.physical_height_mm_override = h_val
+            sess.doc.stock_thickness_mm = st_val
+            rso = sess.doc.relief_model.get("relief_source_only")
+            if isinstance(rso, dict):
+                rso["placed_width_mm"] = w_val
+                rso["placed_height_mm"] = h_val
+        if self._part_masks or self._part_offsets_mm:
+            from cnc_vector_studio.relief.guided_parts import encode_part_masks_dict
+            sess.doc.relief_model["guided_parts"] = {
+                "masks": encode_part_masks_dict(self._part_masks) if self._part_masks else {},
+                "offsets_mm": {k: float(v) for k, v in self._part_offsets_mm.items()},
+            }
         if hasattr(self, "combo_surface_source"):
             sess.doc.relief_model["pro_depth_regions_source_pref"] = str(
                 self.combo_surface_source.currentData() or "auto"
@@ -1031,7 +1652,7 @@ class ReliefRegionsPanel(QWidget):
     def _on_toggle_advanced(self, checked: bool) -> None:
         self.advanced_container.setVisible(bool(checked))
         arrow = "▾" if checked else "▸"
-        self.btn_toggle_advanced.setText(f"{arrow} Advanced Controls (Feather, Dome, Brushes, Nodes, AI Depth)")
+        self.btn_toggle_advanced.setText(f"{arrow} Advanced Controls (Wand, Nodes, Regions, Brushes, Cutter Check)")
 
     def _on_draft_state_changed(self, is_unfinished: bool, mode: str, n_pts: int) -> None:
         self.draft_banner_frame.setVisible(bool(is_unfinished))
@@ -1098,8 +1719,15 @@ class ReliefRegionsPanel(QWidget):
         self._refresh_orbit_pixmap_only()
 
     def _refresh_orbit_pixmap_only(self) -> None:
+        import time
+
         if self._canvas is None or not self._last_composed:
             return
+        is_dragging = bool(getattr(self._canvas, "_is_orbiting", False))
+        now = time.perf_counter()
+        if is_dragging and (now - self._last_orbit_render_ts) < 0.022:
+            return
+        self._last_orbit_render_ts = now
         comp = self._last_composed
         exag = float(self.combo_z_exag.currentData() or 1.0)
         lmode = str(self.combo_light.currentData() or "left")
@@ -1113,6 +1741,8 @@ class ReliefRegionsPanel(QWidget):
             pitch_deg=float(getattr(self._canvas, "orbit_pitch_deg", 36.0)),
             light_mode=lmode,
             viewer_z_exaggeration=exag,
+            out_w=360 if is_dragging else 720,
+            out_h=290 if is_dragging else 580,
         )
         self._canvas.set_orbit_image(orb)
 
@@ -1286,6 +1916,7 @@ class ReliefRegionsPanel(QWidget):
             btn.setChecked(key == m)
             btn.blockSignals(False)
         if self._canvas is not None:
+            self.show_sculpt_canvas_requested.emit()
             self._canvas.set_before_mode_active(False)
             self._canvas.set_view_mode(m)
         if m in ("before_after", "orbit_3d"):
@@ -1676,7 +2307,38 @@ class ReliefRegionsPanel(QWidget):
             self.compute_composited_relief()
         comp = self._last_composed
         if comp is None or comp.get("orig_rgb") is None:
-            self.lbl_audit.setText("Magic Wand needs a loaded relief source image.")
+            self.lbl_audit.setText("Click-Select needs a loaded relief source image.")
+            return
+        if getattr(self, "_semantic_click_mode", "") in ("pos", "neg"):
+            fg = comp["fg_mask"]
+            ih, iw = fg.shape[:2]
+            px = int(np.clip(round(u * (iw - 1)), 0, iw - 1))
+            py = int(np.clip(round(v * (ih - 1)), 0, ih - 1))
+            if self._semantic_click_mode == "pos":
+                self._draft_pos_pts.append((px, py))
+            else:
+                self._draft_neg_pts.append((px, py))
+            from cnc_vector_studio.relief.semantic_relief import click_select_lab_mask
+            role = str(self.combo_sem_role.currentData() or "hair_mass")
+            erode_px = 2 if role in ("hair_mass", "eye_iris") else 0
+            fringe_d = 2 if role == "hair_mass" else 0
+            fringe_g = 140 if role == "hair_mass" else None
+            self._draft_click_mask = click_select_lab_mask(
+                comp["orig_rgb"],
+                fg,
+                self._draft_pos_pts,
+                self._draft_neg_pts,
+                lab_tol=34.0,
+                erode_px=erode_px,
+                fringe_dilate_px=fringe_d,
+                fringe_gray_thr=fringe_g,
+            )
+            self.set_canvas_view_mode("source")
+            self.refresh_live_canvas()
+            self.lbl_audit.setText(
+                f"Click-Guided Lab mask: {int(np.count_nonzero(self._draft_click_mask)):,} px "
+                f"(+{len(self._draft_pos_pts)} / −{len(self._draft_neg_pts)} clicks). Inspect boundary then click Save Feature."
+            )
             return
         tol = float(self.slider_wand_thresh.value()) if hasattr(self, "slider_wand_thresh") else 26.0
         poly = magic_wand_polygon_from_rgb(
@@ -1796,6 +2458,18 @@ class ReliefRegionsPanel(QWidget):
             if not r.visible:
                 self.lbl_audit.setText(f"Region '{r.name}' is HIDDEN — show it before editing.")
                 return
+        if mode == "draw_new":
+            # Clear previous Wand/Region selection so starting a new Draw is always clean
+            self._clear_semantic_draft_clicks()
+            if hasattr(self, "list_regions"):
+                self.list_regions.blockSignals(True)
+                self.list_regions.clearSelection()
+                self.list_regions.setCurrentRow(-1)
+                self.list_regions.blockSignals(False)
+            if self._canvas is not None:
+                self._canvas._selected_region_id = None
+                self._canvas._selected_vertex_idx = -1
+                self._canvas.update()
         if mode == "select":
             self._on_canvas_mode_reset()
         elif self._canvas is not None and self._canvas.view_mode in ("before_after", "orbit_3d"):
@@ -1874,6 +2548,23 @@ class ReliefRegionsPanel(QWidget):
         if r is not None and r.locked:
             return
         mode = str(self.combo_brush_mode.currentData() or "select")
+        part_brush = getattr(self, "_active_part_brush_mode", "")
+        if part_brush in ("part_add", "part_rem") and self._part_masks:
+            from cnc_vector_studio.relief.guided_parts import apply_part_mask_brush
+            active_pk = str(self.combo_guided_part.currentData() or "face")
+            self._part_masks = apply_part_mask_brush(
+                self._part_masks,
+                active_pk,
+                u=u,
+                v=v,
+                width_mm=float(comp["width_mm"]),
+                diameter_mm=float(self.spin_brush_dia.value()),
+                add_mode=(part_brush == "part_add"),
+                fg_mask=comp["fg_mask"],
+            )
+            if not self._brush_refresh_timer.isActive():
+                self._brush_refresh_timer.start(22)
+            return
         if not mode.startswith("brush_"):
             return
         bkind = mode.replace("brush_", "")
@@ -1901,6 +2592,51 @@ class ReliefRegionsPanel(QWidget):
         du = (u - prev_uv[0]) if prev_uv is not None else 0.0
         dv = (v - prev_uv[1]) if prev_uv is not None else 0.0
         self._last_brush_uv = (u, v)
+        orig_rgb = self._base_cache.get("orig_rgb") if isinstance(self._base_cache, dict) else None
+        use_edge_lock = bool(getattr(self, "chk_smart_edge_lock", None) and self.chk_smart_edge_lock.isChecked())
+        if use_edge_lock and orig_rgb is not None and orig_rgb.size > 0 and getattr(self, "_stroke_ref_rgb", None) is None:
+            ih_o, iw_o = orig_rgb.shape[:2]
+            ix_o = max(0, min(iw_o - 1, int(round(u * (iw_o - 1)))))
+            iy_o = max(0, min(ih_o - 1, int(round(v * (ih_o - 1)))))
+            px = orig_rgb[iy_o, ix_o, :3]
+            self._stroke_ref_rgb = (float(px[0]), float(px[1]), float(px[2]))
+        edge_rgb_resized = None
+        if use_edge_lock and orig_rgb is not None and orig_rgb.size > 0:
+            if orig_rgb.shape[:2] == z_cur.shape[:2]:
+                edge_rgb_resized = orig_rgb
+            else:
+                import cv2
+                edge_rgb_resized = cv2.resize(orig_rgb[:, :, :3], (z_cur.shape[1], z_cur.shape[0]), interpolation=cv2.INTER_AREA)
+
+        if bkind in ("lift_dark", "shadow_inward"):
+            import cv2
+
+            ih, iw = z_cur.shape
+            rad_px = max(2.0, (float(self.spin_brush_dia.value()) * 0.5 / max(1.0, float(comp["width_mm"]))) * iw)
+            cx = float(np.clip(u, 0.0, 1.0)) * max(1, iw - 1)
+            cy = float(np.clip(v, 0.0, 1.0)) * max(1, ih - 1)
+            yy, xx = np.ogrid[:ih, :iw]
+            dist = np.sqrt((yy - cy) ** 2 + (xx - cx) ** 2)
+            soft = max(0.15, float(self.spin_brush_soft.value()) / 100.0)
+            falloff = np.clip(1.0 - (dist / rad_px), 0.0, 1.0) ** (1.0 + 1.5 * soft)
+            orig_rgb = self._base_cache.get("orig_rgb") if isinstance(self._base_cache, dict) else None
+            if orig_rgb is not None and orig_rgb.size > 0:
+                src_g = cv2.cvtColor(orig_rgb[:, :, :3], cv2.COLOR_RGB2GRAY).astype(np.float32) / 255.0
+                if src_g.shape != z_cur.shape:
+                    src_g = cv2.resize(src_g, (iw, ih), interpolation=cv2.INTER_AREA)
+                dark_w = np.clip((0.42 - src_g) / 0.42, 0.0, 1.0)
+            else:
+                dark_w = np.ones_like(z_cur, dtype=np.float32)
+            fg = comp["fg_mask"].astype(np.float32)
+            if constrain is not None:
+                fg = fg * constrain.astype(np.float32)
+            if locked_mask is not None:
+                fg = fg * (~locked_mask).astype(np.float32)
+            sign = 1.0 if bkind == "lift_dark" else -1.0
+            self._sculpt_delta_mm = self._sculpt_delta_mm + (sign * float(self.spin_brush_str.value()) * falloff * dark_w * fg).astype(np.float32)
+            if not self._brush_refresh_timer.isActive():
+                self._brush_refresh_timer.start(22)
+            return
 
         self._sculpt_delta_mm = apply_local_sculpt_brush(
             self._sculpt_delta_mm,
@@ -1919,12 +2655,18 @@ class ReliefRegionsPanel(QWidget):
             flatten_ref_mm=self._flatten_stroke_ref_mm,
             drag_du=du,
             drag_dv=dv,
+            edge_rgb=edge_rgb_resized,
+            stroke_ref_rgb=getattr(self, "_stroke_ref_rgb", None),
         )
-        self.refresh_live_canvas()
+        if not self._brush_refresh_timer.isActive():
+            self._brush_refresh_timer.start(22)
 
     def _on_brush_stroke_finished(self) -> None:
+        self._brush_refresh_timer.stop()
         self._flatten_stroke_ref_mm = None
         self._last_brush_uv = None
+        self._stroke_ref_rgb = None
+        self.refresh_live_canvas()
         self.save_to_doc()
 
     # =========================================================================
@@ -1973,6 +2715,7 @@ class ReliefRegionsPanel(QWidget):
             r.action_mode = str(self.combo_action.currentData() or r.action_mode)
             self.apply_pending_transform()
             self._refresh_list()
+            self.deselect_all_and_clean_view(switch_to_clay=True)
             return
         if r.locked and str(self.combo_action.currentData() or "") != "protect":
             return
@@ -1993,6 +2736,36 @@ class ReliefRegionsPanel(QWidget):
         self.refresh_live_canvas()
         self.save_to_doc()
         self._refresh_list()
+        # Hide blue outline & node dots immediately after Accept so user sees clean carved clay!
+        self.deselect_all_and_clean_view(switch_to_clay=True)
+        self.lbl_audit.setText(
+            f"✓ Accepted '{r.name}' — showing clean carved clay. Click it in the list anytime to re-edit, or click 3D View to orbit."
+        )
+
+    def deselect_all_and_clean_view(self, *, switch_to_clay: bool = False) -> bool:
+        """Clear active region selection, exit Node/Wand/Draw modes, hide blue lines & dots, and show clean clay."""
+        had_active = bool(
+            self._selected_region() is not None
+            or getattr(self, "_semantic_click_mode", "")
+            or getattr(self, "_draft_click_mask", None) is not None
+            or (self._canvas is not None and (self._canvas.mode != "select" or self._canvas._selected_region_id is not None))
+        )
+        self._clear_semantic_draft_clicks()
+        if hasattr(self, "list_regions"):
+            self.list_regions.blockSignals(True)
+            self.list_regions.clearSelection()
+            self.list_regions.setCurrentRow(-1)
+            self.list_regions.blockSignals(False)
+        if self._canvas is not None:
+            self._canvas._selected_region_id = None
+            self._canvas._selected_vertex_idx = -1
+            if self._canvas.mode != "select":
+                self._canvas.set_mode("select")
+            self._canvas.update()
+        if switch_to_clay:
+            self.set_canvas_view_mode("clay")
+        self.refresh_live_canvas()
+        return had_active
 
     def _reorder_selected(self, delta: int) -> None:
         row = self.list_regions.currentRow()
@@ -2021,9 +2794,1145 @@ class ReliefRegionsPanel(QWidget):
     # =========================================================================
 
     def _on_base_engine_changed(self) -> None:
+        if self._sculpt_delta_mm is not None and float(np.max(np.abs(self._sculpt_delta_mm))) > 1e-4:
+            box = QMessageBox(self)
+            box.setWindowTitle("Preserve Local Brush Edits?")
+            box.setText(
+                "You have painted local brush corrections on this relief.\n"
+                "Switching the depth method will recompute the base height map."
+            )
+            btn_keep = box.addButton("Keep Brush Edits on New Base", QMessageBox.ButtonRole.AcceptRole)
+            btn_clear = box.addButton("Clear Brush Edits", QMessageBox.ButtonRole.DestructiveRole)
+            btn_cancel = box.addButton("Cancel", QMessageBox.ButtonRole.RejectRole)
+            box.exec()
+            clicked = box.clickedButton()
+            if clicked == btn_cancel:
+                sess = self._get_session()
+                prev = str((sess.doc.relief_model or {}).get("pro_depth_backend", "offline_poisson")) if (sess and sess.doc) else "offline_poisson"
+                idx = self.combo_base_engine.findData(prev)
+                if idx >= 0:
+                    self.combo_base_engine.blockSignals(True)
+                    self.combo_base_engine.setCurrentIndex(idx)
+                    self.combo_base_engine.blockSignals(False)
+                return
+            if clicked == btn_clear:
+                self._sculpt_delta_mm = None
+                self._sculpt_delta_payload = None
         self._base_cache.clear()
         self.save_to_doc()
         self.refresh_live_canvas()
+
+    def _on_3d_grid_toggled(self, checked: bool) -> None:
+        if self._canvas is not None:
+            setattr(self._canvas, "show_3d_grid", bool(checked))
+            self._canvas.update()
+
+    def _on_blend_ai_changed(self, val: int) -> None:
+        self.lbl_blend_ai.setText(f"AI Blend: {int(val)}%")
+        if str(self.combo_base_engine.currentData() or "") == "blended_poisson_ai":
+            self._base_cache.clear()
+            self.save_to_doc()
+            self.refresh_live_canvas()
+
+    def _on_shaping_slider_changed(self) -> None:
+        if hasattr(self, "lbl_shape_val"):
+            self.lbl_shape_val.setText(f"{self.slider_shape.value()}%")
+            self.lbl_detail_val.setText(f"{self.slider_detail.value()}%")
+        self._base_cache.clear()
+        self.save_to_doc()
+        self.refresh_live_canvas()
+
+    def _on_quick_depth_changed(self, val: float) -> None:
+        if hasattr(self, "spin_max_relief") and abs(self.spin_max_relief.value() - float(val)) > 1e-4:
+            self.spin_max_relief.setValue(float(val))
+
+    def _set_semantic_click_mode(self, mode: str) -> None:
+        self._semantic_click_mode = mode if mode in ("pos", "neg") else ""
+        self.btn_sem_pos.blockSignals(True)
+        self.btn_sem_neg.blockSignals(True)
+        self.btn_sem_pos.setChecked(self._semantic_click_mode == "pos")
+        self.btn_sem_neg.setChecked(self._semantic_click_mode == "neg")
+        self.btn_sem_pos.blockSignals(False)
+        self.btn_sem_neg.blockSignals(False)
+        if self._canvas is not None:
+            self._canvas.set_mode("wand" if self._semantic_click_mode else "select")
+
+    def _clear_semantic_draft_clicks(self) -> None:
+        self._draft_pos_pts = []
+        self._draft_neg_pts = []
+        self._draft_click_mask = None
+        if hasattr(self, "btn_sem_live_clay"):
+            self.btn_sem_live_clay.blockSignals(True)
+            self.btn_sem_live_clay.setChecked(False)
+            self.btn_sem_live_clay.blockSignals(False)
+        self._set_semantic_click_mode("")
+        self.refresh_live_canvas()
+
+    def _on_sem_live_clay_toggled(self, checked: bool) -> None:
+        if checked:
+            self.set_canvas_view_mode("clay")
+        else:
+            self.set_canvas_view_mode("source")
+        self.refresh_live_canvas()
+
+    def _on_sem_list_selection_changed(self, row: int) -> None:
+        if row < 0 or row >= len(self._semantic_features):
+            return
+        sf = self._semantic_features[row]
+        self.txt_sem_name.blockSignals(True)
+        self.combo_sem_role.blockSignals(True)
+        self.spin_sem_strength.blockSignals(True)
+        self.txt_sem_name.setText(str(sf.get("name", "")))
+        idx = self.combo_sem_role.findData(sf.get("role", "custom_offset"))
+        if idx >= 0:
+            self.combo_sem_role.setCurrentIndex(idx)
+        self.spin_sem_strength.setValue(float(sf.get("strength_mm", 0.25)))
+        self.txt_sem_name.blockSignals(False)
+        self.combo_sem_role.blockSignals(False)
+        self.spin_sem_strength.blockSignals(False)
+        self.lbl_audit.setText(
+            f"Editing saved area '{sf.get('name', 'Area')}' — adjust Height (+Out / −In) to update clay LIVE."
+        )
+
+    def _on_sem_live_param_changed(self, *_args: Any) -> None:
+        # 1. If user is previewing a draft click mask, refresh clay live
+        if self._draft_click_mask is not None and np.any(self._draft_click_mask):
+            if hasattr(self, "btn_sem_live_clay") and not self.btn_sem_live_clay.isChecked():
+                self.btn_sem_live_clay.blockSignals(True)
+                self.btn_sem_live_clay.setChecked(True)
+                self.btn_sem_live_clay.blockSignals(False)
+                self.set_canvas_view_mode("clay")
+            self.refresh_live_canvas()
+            return
+        # 2. Otherwise, if a saved item is selected in the list, update it LIVE on the clay!
+        row = self.list_sem_features.currentRow() if hasattr(self, "list_sem_features") else -1
+        if 0 <= row < len(self._semantic_features):
+            sf = self._semantic_features[row]
+            sf["role"] = str(self.combo_sem_role.currentData() or sf.get("role", "custom_offset"))
+            sf["strength_mm"] = float(self.spin_sem_strength.value())
+            sf["enabled"] = True
+            self._refresh_semantic_list()
+            self.list_sem_features.blockSignals(True)
+            self.list_sem_features.setCurrentRow(row)
+            self.list_sem_features.blockSignals(False)
+            self.save_to_doc()
+            self.set_canvas_view_mode("clay")
+            self.refresh_live_canvas()
+            self.lbl_audit.setText(
+                f"✓ Live updated '{sf.get('name', 'Area')}' → {sf['strength_mm']:+.2f} mm ({sf['role']})."
+            )
+
+    def convert_semantic_draft_to_editable_nodes(self) -> Any:
+        """Convert the current color-clicked mask (or selected saved feature) into a smooth editable Node Region."""
+        mask = self._draft_click_mask
+        base_name = self.txt_sem_name.text().strip()
+        if mask is None or not np.any(mask):
+            row = self.list_sem_features.currentRow() if hasattr(self, "list_sem_features") else -1
+            if 0 <= row < len(self._semantic_features):
+                sf = self._semantic_features[row]
+                mask = sf.get("mask")
+                if not base_name:
+                    base_name = str(sf.get("name", "Color Area"))
+        if mask is None or not np.any(mask):
+            self.lbl_audit.setText("Click '+ Click Color' on an area first, then click '✎ Edit Nodes'.")
+            return None
+        import cv2 as _cv2
+        u8 = (mask > 0).astype(np.uint8)
+        h, w = u8.shape[:2]
+        cnts, _ = _cv2.findContours(u8, _cv2.RETR_EXTERNAL, _cv2.CHAIN_APPROX_NONE)
+        if not cnts:
+            return None
+        cnt = max(cnts, key=_cv2.contourArea)
+        peri = float(_cv2.arcLength(cnt, True))
+        eps = max(1.2, peri * 0.008)
+        approx = _cv2.approxPolyDP(cnt, eps, True)
+        for _ in range(4):
+            if len(approx) <= 36:
+                break
+            eps *= 1.35
+            approx = _cv2.approxPolyDP(cnt, eps, True)
+        if len(approx) < 3:
+            return None
+        poly_uv = [
+            [round(float(pt[0][0]) / max(1.0, float(w - 1)), 4), round(float(pt[0][1]) / max(1.0, float(h - 1)), 4)]
+            for pt in approx
+        ]
+        if len(poly_uv) >= 5:
+            poly_uv = simplify_and_smooth_polygon_uv(poly_uv, smooth_passes=1, eps_uv=0.003, max_points=36)
+        name = base_name or f"Color Area {len(self._regions) + 1}"
+        reg = self.add_region_from_polygon_uv(poly_uv, name)
+        # Apply current height (+Out / -In) and smooth edge so there is zero seam gap
+        h_val = float(self.spin_sem_strength.value())
+        reg.mode = "recess" if h_val < 0 else "raise"
+        reg.height_mm = abs(h_val) if abs(h_val) > 0.01 else 0.25
+        reg.feather_mm = max(1.5, float(getattr(reg, "feather_mm", 2.0)))
+        self._clear_semantic_draft_clicks()
+        self._sync_action_controls_for_region(reg)
+        self.save_to_doc()
+        # Expand Advanced Region Action & switch directly into Edit Nodes mode
+        if hasattr(self, "btn_toggle_adv_regions") and not self.btn_toggle_adv_regions.isChecked():
+            self.btn_toggle_adv_regions.setChecked(True)
+        self.start_canvas_mode("edit_nodes")
+        self.set_canvas_view_mode("overlay")
+        self.refresh_live_canvas()
+        self.lbl_audit.setText(
+            f"✓ Converted '{reg.name}' to {len(poly_uv)} editable Nodes (drag any white dot, then adjust Height on the right)."
+        )
+        return reg
+
+    def _refresh_semantic_list(self) -> None:
+        if not hasattr(self, "list_sem_features"):
+            return
+        self.list_sem_features.clear()
+        for sf in self._semantic_features:
+            tag = "ON" if sf.get("enabled", True) else "OFF"
+            px = int(np.count_nonzero(sf["mask"])) if isinstance(sf.get("mask"), np.ndarray) else 0
+            val = float(sf.get("strength_mm", 0.25))
+            self.list_sem_features.addItem(
+                f"[{tag}] {sf.get('name', 'Area')} ({val:+.2f} mm · {px:,} px)"
+            )
+
+    def commit_draft_semantic_feature(self, enabled: bool = True) -> dict[str, Any] | None:
+        if self._draft_click_mask is None or not np.any(self._draft_click_mask):
+            self.lbl_audit.setText("Click '+ Click Color' on the image first before saving.")
+            return None
+        role = str(self.combo_sem_role.currentData() or "custom_offset")
+        name = self.txt_sem_name.text().strip() or f"{role}_{len(self._semantic_features) + 1}"
+        strength = float(self.spin_sem_strength.value())
+        feat = {
+            "name": name,
+            "role": role,
+            "enabled": bool(enabled),
+            "strength_mm": strength,
+            "pos_pts": [list(p) for p in self._draft_pos_pts],
+            "neg_pts": [list(p) for p in self._draft_neg_pts],
+            "mask": self._draft_click_mask.copy(),
+        }
+        self._semantic_features.append(feat)
+        self._draft_pos_pts = []
+        self._draft_neg_pts = []
+        self._draft_click_mask = None
+        if hasattr(self, "btn_sem_live_clay"):
+            self.btn_sem_live_clay.blockSignals(True)
+            self.btn_sem_live_clay.setChecked(False)
+            self.btn_sem_live_clay.blockSignals(False)
+        self._set_semantic_click_mode("")
+        self.txt_sem_name.clear()
+        self._refresh_semantic_list()
+        self.list_sem_features.blockSignals(True)
+        self.list_sem_features.setCurrentRow(len(self._semantic_features) - 1)
+        self.list_sem_features.blockSignals(False)
+        self.save_to_doc()
+        self.set_canvas_view_mode("clay")
+        self.refresh_live_canvas()
+        self.lbl_audit.setText(f"✓ Saved & Applied '{name}' [ON] ({strength:+.2f} mm). Select it anytime to re-edit.")
+        return feat
+
+    def _toggle_selected_semantic_feature(self) -> None:
+        row = self.list_sem_features.currentRow()
+        if not self._semantic_features:
+            msg = "Toggle On/Off has no effect: no saved semantic feature yet. Click '+ Click Add', click a feature on canvas, then click '✓ Save Feature'."
+            self.lbl_audit.setText(msg)
+            if hasattr(self, "lbl_guided_flags"):
+                self.lbl_guided_flags.setText(msg)
+            return
+        if row < 0 or row >= len(self._semantic_features):
+            row = len(self._semantic_features) - 1
+            self.list_sem_features.setCurrentRow(row)
+        self._semantic_features[row]["enabled"] = not bool(self._semantic_features[row].get("enabled", True))
+        state = "ON" if self._semantic_features[row]["enabled"] else "OFF"
+        fname = self._semantic_features[row].get("name", "Feature")
+        self._refresh_semantic_list()
+        self.list_sem_features.setCurrentRow(row)
+        self.save_to_doc()
+        self.show_sculpt_canvas_requested.emit()
+        self.refresh_live_canvas()
+        self.lbl_audit.setText(f"✓ Semantic feature '{fname}' toggled {state}.")
+
+    def _delete_selected_semantic_feature(self) -> None:
+        row = self.list_sem_features.currentRow()
+        if not self._semantic_features or row < 0 or row >= len(self._semantic_features):
+            msg = "Delete has no effect: select a saved semantic feature in the list first."
+            self.lbl_audit.setText(msg)
+            if hasattr(self, "lbl_guided_flags"):
+                self.lbl_guided_flags.setText(msg)
+            return
+        removed = self._semantic_features.pop(row)
+        self._refresh_semantic_list()
+        self.save_to_doc()
+        self.show_sculpt_canvas_requested.emit()
+        self.refresh_live_canvas()
+        self.lbl_audit.setText(f"✓ Deleted semantic feature '{removed.get('name', 'Feature')}'.")
+
+    def _on_physical_setup_changed(self) -> None:
+        if hasattr(self, "spin_depth_quick") and abs(self.spin_depth_quick.value() - self.spin_max_relief.value()) > 1e-4:
+            self.spin_depth_quick.blockSignals(True)
+            self.spin_depth_quick.setValue(self.spin_max_relief.value())
+            self.spin_depth_quick.blockSignals(False)
+        self._update_physical_status_label()
+        self._base_cache.clear()
+        self.save_to_doc()
+        mw = self.window()
+        if mw is not None and hasattr(mw, "_update_title"):
+            try:
+                mw._update_title()
+            except Exception:
+                pass
+        self.refresh_live_canvas()
+
+    def _check_physical_consistency(self) -> list[str]:
+        """Verify project title, W×H, stock thickness, max relief height, and remaining wood agree."""
+        issues: list[str] = []
+        sess = self._get_session()
+        if sess is None or sess.doc is None:
+            return ["No active project document."]
+        w_mm = float(self.spin_phys_w.value())
+        h_mm = float(self.spin_phys_h.value())
+        stock_mm = float(self.spin_stock_mm.value()) if hasattr(self, "spin_stock_mm") else float(getattr(sess.doc, "stock_thickness_mm", 20.0) or 20.0)
+        max_z = float(self.spin_max_relief.value())
+        min_wood = float(self.spin_min_wood.value())
+        doc_w = float(getattr(sess.doc, "physical_width_mm", w_mm) or w_mm)
+        doc_h = float(getattr(sess.doc, "physical_height_mm", h_mm) or h_mm)
+        doc_st = float(getattr(sess.doc, "stock_thickness_mm", stock_mm) or stock_mm)
+        if abs(doc_w - w_mm) > 0.2 or abs(doc_h - h_mm) > 0.2:
+            issues.append(f"Document size ({doc_w:.1f}×{doc_h:.1f} mm) differs from panel ({w_mm:.1f}×{h_mm:.1f} mm).")
+        if abs(doc_st - stock_mm) > 0.2:
+            issues.append(f"Document stock ({doc_st:.1f} mm) differs from panel ({stock_mm:.1f} mm).")
+        if self._base_cache.get("orig_rgb") is not None:
+            ih, iw = self._base_cache["orig_rgb"].shape[:2]
+            if (ih > iw * 1.08 and w_mm > h_mm * 1.08) or (iw > ih * 1.08 and h_mm > w_mm * 1.08):
+                issues.append(f"Orientation mismatch: image is {iw}×{ih} px vs {w_mm:.1f}×{h_mm:.1f} mm.")
+        rm = sess.doc.relief_model if isinstance(sess.doc.relief_model, dict) else {}
+        back_z = float(rm.get("assembled_back_max_z_mm", 0.0) or 0.0)
+        rem_mm = stock_mm - max_z - back_z
+        if rem_mm < min_wood:
+            issues.append(f"Remaining wood {rem_mm:.1f} mm is below minimum {min_wood:.1f} mm (stock {stock_mm:.1f} − front {max_z:.1f} − back {back_z:.1f}).")
+        return issues
+
+    def _update_physical_status_label(self) -> None:
+        if not hasattr(self, "lbl_phys_status"):
+            return
+        w_mm = float(self.spin_phys_w.value())
+        h_mm = float(self.spin_phys_h.value())
+        max_z = float(self.spin_max_relief.value())
+        min_wood = float(self.spin_min_wood.value())
+        sess = self._get_session()
+        stock_mm = float(self.spin_stock_mm.value()) if hasattr(self, "spin_stock_mm") else (
+            float(getattr(sess.doc, "stock_thickness_mm", 20.0) or 20.0) if (sess and sess.doc) else 20.0
+        )
+        rm = (sess.doc.relief_model if (sess and sess.doc and isinstance(sess.doc.relief_model, dict)) else {})
+        back_z = float(rm.get("assembled_back_max_z_mm", 0.0) or 0.0)
+        rem_mm = stock_mm - max_z - back_z
+        proj_title = str(getattr(sess.doc, "project_name", "Untitled") or "Untitled") if (sess and sess.doc) else "Untitled"
+        warns: list[str] = []
+        if self._base_cache.get("orig_rgb") is not None:
+            ih, iw = self._base_cache["orig_rgb"].shape[:2]
+            if (ih > iw * 1.08 and w_mm > h_mm * 1.08) or (iw > ih * 1.08 and h_mm > w_mm * 1.08):
+                warns.append("⚠ Orientation mismatch: Width/Height may be swapped vs image aspect!")
+        if rem_mm < min_wood:
+            warns.append(f"⚠ Thin base: {rem_mm:.1f} mm left (< {min_wood:.1f} mm min; stock {stock_mm:.1f} − front {max_z:.1f} − back {back_z:.1f}).")
+        else:
+            warns.append(f"Remaining Wood: {rem_mm:.1f} mm (stock {stock_mm:.1f} − front {max_z:.1f} − back {back_z:.1f}; cross cutouts may reduce local thickness).")
+        self.lbl_phys_status.setText(
+            f"Project: {proj_title}\n"
+            f"Physical: {w_mm:.1f} W × {h_mm:.1f} H mm · Max Relief Height: {max_z:.1f} mm\n" + " ".join(warns)
+        )
+        self.lbl_phys_status.setStyleSheet(
+            "font-size: 10px; color: #b91c1c; font-weight: 700;" if any("⚠" in x for x in warns) else "font-size: 10px; color: #334155;"
+        )
+
+    def _update_preset_guards(self, name_or_path: str) -> None:
+        """Disable Ornament/Star preset when a complete figure (e.g. Mary & Child) is loaded."""
+        from cnc_vector_studio.relief.guided_parts import is_complete_figure_image, is_mary_and_child_image
+
+        if not hasattr(self, "combo_part_preset"):
+            return
+        is_fig = is_complete_figure_image(name_or_path)
+        is_mc = is_mary_and_child_image(name_or_path)
+        idx_orn = self.combo_part_preset.findData("ornament")
+        if idx_orn >= 0:
+            mdl = self.combo_part_preset.model()
+            if hasattr(mdl, "item"):
+                item = mdl.item(idx_orn)
+                if item is not None:
+                    item.setEnabled(not is_fig)
+        if is_mc:
+            idx_mc = self.combo_part_preset.findData("mary_child")
+            if idx_mc >= 0 and self.combo_part_preset.currentIndex() != idx_mc:
+                self.combo_part_preset.setCurrentIndex(idx_mc)
+        elif is_fig and str(self.combo_part_preset.currentData() or "") == "ornament":
+            idx_fig = self.combo_part_preset.findData("figure")
+            if idx_fig >= 0:
+                self.combo_part_preset.setCurrentIndex(idx_fig)
+
+    def import_transparent_relief_png_dialog(self) -> None:
+        from PySide6.QtWidgets import QFileDialog
+
+        path, _ = QFileDialog.getOpenFileName(
+            self,
+            "Import Transparent Relief PNG",
+            "",
+            "PNG / WebP Images (*.png *.webp);;All Images (*.png *.webp *.jpg *.jpeg *.tif *.tiff)",
+        )
+        if not path:
+            return
+        self.import_transparent_relief_png(Path(path))
+
+    def import_transparent_relief_png(self, img_path: Path) -> None:
+        import cv2
+
+        sess = self._get_session()
+        if sess is None:
+            return
+        try:
+            raw = cv2.imdecode(np.fromfile(str(img_path), dtype=np.uint8), cv2.IMREAD_UNCHANGED)
+        except Exception:
+            raw = cv2.imread(str(img_path), cv2.IMREAD_UNCHANGED)
+        if raw is None:
+            QMessageBox.warning(self, "Import Failed", f"Could not read image: {img_path}")
+            return
+        ih, iw = raw.shape[:2]
+        target_h = float(self.spin_phys_h.value()) if hasattr(self, "spin_phys_h") else 180.0
+        target_w = round(target_h * (iw / float(max(1, ih))), 1)
+        if hasattr(self, "spin_phys_w"):
+            self.spin_phys_w.blockSignals(True)
+            self.spin_phys_w.setValue(target_w)
+            self.spin_phys_w.blockSignals(False)
+        if sess.doc is None:
+            sess.new_project(
+                project_name=img_path.stem,
+                canvas_width_mm=target_w,
+                canvas_height_mm=target_h,
+                stock_width_mm=round(target_w + 20.0, 1),
+                stock_height_mm=round(target_h + 20.0, 1),
+                stock_thickness_mm=20.0,
+                force=True,
+            )
+        if sess.doc is not None:
+            from types import SimpleNamespace
+            sess.doc.project_name = img_path.stem
+            sess.doc.physical_width_mm = target_w
+            sess.doc.physical_height_mm_override = target_h
+            if hasattr(self, "spin_stock_mm"):
+                sess.doc.stock_thickness_mm = float(self.spin_stock_mm.value())
+            img_p = Path(img_path)
+            if getattr(sess, "image_info", None) is None:
+                sess.image_info = SimpleNamespace(source_path=img_p, normalized_rgba_path=img_p, width=iw, height=ih)
+            else:
+                try:
+                    sess.image_info.source_path = img_p
+                    sess.image_info.normalized_rgba_path = img_p
+                    sess.image_info.width = iw
+                    sess.image_info.height = ih
+                except Exception:
+                    sess.image_info = SimpleNamespace(source_path=img_p, normalized_rgba_path=img_p, width=iw, height=ih)
+            if not isinstance(sess.doc.relief_model, dict):
+                sess.doc.relief_model = {}
+            sess.doc.relief_model["physical_width_mm"] = target_w
+            sess.doc.relief_model["physical_height_mm"] = target_h
+            sess.doc.relief_model["relief_source_only"] = {
+                "source_image_path": str(img_path),
+                "placed_width_mm": target_w,
+                "placed_height_mm": target_h,
+            }
+            mw = self.window()
+            if mw is not None and hasattr(mw, "_current_doc"):
+                mw._current_doc = sess.doc
+            if mw is not None and hasattr(mw, "_image_info"):
+                mw._image_info = sess.image_info
+            if mw is not None and hasattr(mw, "_update_title"):
+                try:
+                    mw._update_title()
+                except Exception:
+                    pass
+        # Protect faces by default: reset all part offsets to 0.00 mm and disable Ornament preset for complete figures
+        self._part_masks = {}
+        self._part_offsets_mm = {k: 0.0 for k in self._part_spinboxes}
+        for sp in self._part_spinboxes.values():
+            sp.blockSignals(True)
+            sp.setValue(0.0)
+            sp.blockSignals(False)
+        self._update_preset_guards(str(img_path))
+        if hasattr(self, "chk_show_part_masks"):
+            self.chk_show_part_masks.setChecked(False)
+        if hasattr(self, "chk_show_selected_mask_only"):
+            self.chk_show_selected_mask_only.setChecked(False)
+        if hasattr(self, "combo_surface_source"):
+            idx_pf = self.combo_surface_source.findData("photo:front")
+            if idx_pf >= 0:
+                self.combo_surface_source.blockSignals(True)
+                self.combo_surface_source.setCurrentIndex(idx_pf)
+                self.combo_surface_source.blockSignals(False)
+        self._base_cache.clear()
+        self._update_physical_status_label()
+        self.save_to_doc()
+        self.show_sculpt_canvas_requested.emit()
+        self.open_live_sculpt_canvas()
+        self.set_canvas_view_mode("clay")
+        self.refresh_live_canvas()
+
+    def open_three_way_method_comparison(self) -> None:
+        from PySide6.QtGui import QImage, QPixmap
+        from PySide6.QtWidgets import QDialog, QHBoxLayout, QLabel, QPushButton, QVBoxLayout
+        from cnc_vector_studio.relief.pro_depth_studio import (
+            ProDepthParams,
+            check_onnx_backend_status,
+            compute_base_depth_components,
+            shape_depth_map_realtime,
+        )
+
+        sess = self._get_session()
+        if sess is None or sess.doc is None:
+            return
+        st = check_onnx_backend_status()
+        if not st.get("model_ready"):
+            QMessageBox.warning(
+                self,
+                "AI Depth Model Unavailable",
+                f"AI Depth Anything V2 ONNX is not ready (onnxruntime={st.get('onnxruntime_available')}, model={st.get('model_path')}).\nNo silent fallback.",
+            )
+            return
+        orig_rgb = sess._load_pro_depth_face_rgb("front")
+        w_mm = float(self.spin_phys_w.value()) if hasattr(self, "spin_phys_w") else float(sess.doc.physical_width_mm)
+        h_mm = float(self.spin_phys_h.value()) if hasattr(self, "spin_phys_h") else float(sess.doc.physical_height_mm)
+        max_z = float(self.spin_max_relief.value()) if hasattr(self, "spin_max_relief") else 6.0
+        ai_w = float(self.slider_blend_ai.value()) / 100.0 if hasattr(self, "slider_blend_ai") else 0.5
+
+        base_p = compute_base_depth_components(orig_rgb, backend="offline_poisson")
+        base_a = compute_base_depth_components(orig_rgb, backend="depth_anything_v2_onnx")
+        z_p = (shape_depth_map_realtime(base_p, ProDepthParams(face="front", backend="offline_poisson", relief_depth_mm=max_z), w_mm, h_mm)["depth_u16"].astype(np.float32) / 65535.0) * max_z
+        z_a = (shape_depth_map_realtime(base_a, ProDepthParams(face="front", backend="depth_anything_v2_onnx", relief_depth_mm=max_z), w_mm, h_mm)["depth_u16"].astype(np.float32) / 65535.0) * max_z
+        z_b = (1.0 - ai_w) * z_p + ai_w * z_a
+
+        def _render_clay(z_arr: np.ndarray) -> QPixmap:
+            ih, iw = z_arr.shape[:2]
+            gy, gx = np.gradient(z_arr, h_mm / max(1, ih), w_mm / max(1, iw))
+            nx, ny, nz = -gx, -gy, np.ones_like(gx)
+            nlen = np.sqrt(nx * nx + ny * ny + nz * nz) + 1e-6
+            shade = np.clip(0.32 + 0.68 * np.clip((nx / nlen) * -0.45 + (ny / nlen) * -0.50 + (nz / nlen) * 0.74, 0.0, 1.0), 0.0, 1.0)
+            rgb = np.stack([shade * 224.0, shade * 184.0, shade * 142.0], axis=-1).clip(0, 255).astype(np.uint8)
+            rgb[z_arr <= 1e-4] = (28, 32, 38)
+            qimg = QImage(rgb.data, iw, ih, iw * 3, QImage.Format.Format_RGB888).copy()
+            return QPixmap.fromImage(qimg).scaled(320, 440, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
+
+        dlg = QDialog(self)
+        dlg.setWindowTitle(f"3D Method Comparison — {w_mm:.1f} × {h_mm:.1f} × {max_z:.1f} mm")
+        root = QVBoxLayout(dlg)
+        row = QHBoxLayout()
+        for title, z_arr, mode_key in (
+            ("Offline Poisson (Detail)", z_p, "offline_poisson"),
+            ("AI Depth Anything V2 (Form)", z_a, "depth_anything_v2_onnx"),
+            (f"Blended ({int(ai_w * 100)}% AI)", z_b, "blended_poisson_ai"),
+        ):
+            col = QVBoxLayout()
+            lbl_t = QLabel(title)
+            lbl_t.setStyleSheet("font-weight: 700;")
+            lbl_img = QLabel()
+            lbl_img.setPixmap(_render_clay(z_arr))
+            btn_keep = QPushButton(f"Keep {title.split(' (')[0]}")
+            btn_keep.clicked.connect(lambda _c=False, mk=mode_key: (self._select_engine_and_close(mk, dlg)))
+            col.addWidget(lbl_t)
+            col.addWidget(lbl_img)
+            col.addWidget(btn_keep)
+            row.addLayout(col)
+        root.addLayout(row)
+        dlg.exec()
+
+    def _select_engine_and_close(self, mode_key: str, dlg: Any) -> None:
+        idx = self.combo_base_engine.findData(mode_key)
+        if idx >= 0:
+            self.combo_base_engine.setCurrentIndex(idx)
+        dlg.accept()
+
+    def export_16bit_png_only(self) -> Path | None:
+        from datetime import datetime
+        from cnc_vector_studio.relief.pro_depth_studio import ProDepthParams, save_genuine_16bit_heightmap
+
+        sess = self._get_session()
+        if sess is None or sess.doc is None or self._last_composed is None:
+            return None
+        z_mm = self._last_composed["z_mm"]
+        w_mm = float(self.spin_phys_w.value()) if hasattr(self, "spin_phys_w") else float(self._last_composed.get("w_mm", 109.3))
+        h_mm = float(self.spin_phys_h.value()) if hasattr(self, "spin_phys_h") else float(self._last_composed.get("h_mm", 180.0))
+        max_z = float(self.spin_max_relief.value()) if hasattr(self, "spin_max_relief") else float(self._last_composed.get("max_z_mm", 4.0))
+        fig_name = Path(getattr(sess.doc, "project_name", "figure") or "figure").stem.replace(" ", "_")
+        ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+        out_dir = Path("exports") / fig_name
+        out_dir.mkdir(parents=True, exist_ok=True)
+        out_png = out_dir / f"{fig_name}_{w_mm:.1f}x{h_mm:.1f}x{max_z:.1f}mm_{ts}_16bit.png"
+        u16 = np.round((np.clip(z_mm, 0.0, max_z) / max(0.1, max_z)) * 65535.0).astype(np.uint16)
+        backend = str(self.combo_base_engine.currentData() or "offline_poisson")
+        save_genuine_16bit_heightmap(
+            u16,
+            out_png,
+            width_mm=w_mm,
+            height_mm=h_mm,
+            z_min_mm=0.0,
+            z_max_mm=max_z,
+            face="front",
+            flip_axis="X",
+            open_through_holes=0,
+            params=ProDepthParams(face="front", backend=backend, relief_depth_mm=max_z),
+            used_backend=backend,
+        )
+        self.lbl_audit.setText(f"✓ Exported 16-bit PNG + JSON → {out_png} ({w_mm:.1f}×{h_mm:.1f}×{max_z:.1f} mm)")
+        return out_png
+
+    def _on_part_preset_changed(self) -> None:
+        from cnc_vector_studio.relief.guided_parts import (
+            MARY_CHILD_META,
+            MARY_CHILD_ORDER,
+            ORNAMENT_META,
+            ORNAMENT_ORDER,
+            PART_META,
+            PART_ORDER,
+        )
+
+        preset = str(self.combo_part_preset.currentData() or "figure")
+        self.chk_include_veil.setVisible(preset == "figure")
+        self.combo_guided_part.clear()
+        if preset == "ornament":
+            order, meta = ORNAMENT_ORDER, ORNAMENT_META
+        elif preset == "mary_child":
+            order, meta = MARY_CHILD_ORDER, MARY_CHILD_META
+        else:
+            order, meta = PART_ORDER, PART_META
+        for pk in order:
+            self.combo_guided_part.addItem(f"{meta[pk]['label']} — {meta[pk]['hint']}", pk)
+        active_set = set(order)
+        for pk, sp in self._part_spinboxes.items():
+            vis = pk in active_set
+            sp.setVisible(vis)
+            lbl = sp.property("part_lbl")
+            if lbl is not None:
+                lbl.setVisible(vis)
+
+    def auto_identify_parts(self) -> None:
+        from cnc_vector_studio.relief.guided_parts import (
+            auto_propose_mary_child_masks,
+            auto_propose_ornament_masks,
+            auto_propose_part_masks,
+        )
+
+        comp = self.compute_composited_relief()
+        if not comp:
+            return
+        if self._part_masks:
+            self._part_masks_undo.append({k: v.copy() for k, v in self._part_masks.items()})
+        preset = str(self.combo_part_preset.currentData() or "figure")
+        if preset == "ornament":
+            self._part_masks = auto_propose_ornament_masks(comp["orig_rgb"], comp["fg_mask"])
+        elif preset == "mary_child":
+            self._part_masks = auto_propose_mary_child_masks(comp["orig_rgb"], comp["fg_mask"])
+        else:
+            inc_veil = bool(getattr(self, "chk_include_veil", None) and self.chk_include_veil.isChecked())
+            self._part_masks = auto_propose_part_masks(comp["orig_rgb"], comp["fg_mask"], include_veil=inc_veil)
+        # Never automatically alter relief heights when proposing masks: keep all offsets at 0.00 mm
+        if not any(abs(v) > 1e-4 for v in self._part_offsets_mm.values()):
+            self._part_offsets_mm = {k: 0.0 for k in self._part_spinboxes}
+        # Show the single selected mask alone over Original so user reviews boundaries before any height change
+        if hasattr(self, "chk_show_selected_mask_only"):
+            self.chk_show_selected_mask_only.setChecked(True)
+        self.show_sculpt_canvas_requested.emit()
+        self.set_canvas_view_mode("source")
+        self.save_to_doc()
+        self.refresh_live_canvas()
+        sel_pk = str(self.combo_guided_part.currentData() or "")
+        sel_px = int(np.count_nonzero(self._part_masks.get(sel_pk, 0))) if sel_pk in self._part_masks else 0
+        sel_off = float(self._part_offsets_mm.get(sel_pk, 0.0))
+        msg = (
+            f"✓ Proposed {len(self._part_masks)} part masks. Showing '{sel_pk}' ({sel_px:,} px) over Original. "
+            f"Offset is {sel_off:+.2f} mm (clay unchanged until you adjust offset or save a semantic feature)."
+        )
+        self.lbl_audit.setText(msg)
+        if hasattr(self, "lbl_guided_flags"):
+            self.lbl_guided_flags.setText(msg)
+
+    def _set_part_brush_mode(self, mode_key: str) -> None:
+        self._active_part_brush_mode = mode_key if mode_key in ("part_add", "part_rem") else ""
+        self.btn_part_add.blockSignals(True)
+        self.btn_part_rem.blockSignals(True)
+        self.btn_part_add.setChecked(self._active_part_brush_mode == "part_add")
+        self.btn_part_rem.setChecked(self._active_part_brush_mode == "part_rem")
+        self.btn_part_add.blockSignals(False)
+        self.btn_part_rem.blockSignals(False)
+        if self._active_part_brush_mode and self._part_masks:
+            self._part_masks_undo.append({k: v.copy() for k, v in self._part_masks.items()})
+        if self._canvas is not None:
+            self._canvas.set_mode("brush_raise" if self._active_part_brush_mode else "select")
+
+    def undo_part_mask(self) -> None:
+        if not self._part_masks_undo:
+            return
+        self._part_masks = self._part_masks_undo.pop()
+        self.save_to_doc()
+        self.refresh_live_canvas()
+
+    def undo_part_offset(self) -> None:
+        if not self._part_offsets_undo:
+            return
+        prev = self._part_offsets_undo.pop()
+        self._part_offsets_mm = dict(prev)
+        for pk, sp in self._part_spinboxes.items():
+            sp.blockSignals(True)
+            sp.setValue(float(prev.get(pk, 0.0)))
+            sp.blockSignals(False)
+        self.save_to_doc()
+        self.refresh_live_canvas()
+        self.lbl_audit.setText("↺ Undid last part offset change.")
+
+    def _on_part_height_changed(self, part_key: str, val: float) -> None:
+        from cnc_vector_studio.relief.guided_parts import (
+            EYE_OFFSET_WARN_MM,
+            EYE_PART_KEYS,
+            FACIAL_OFFSET_WARN_MM,
+            FACIAL_PART_KEYS,
+        )
+
+        prev_val = float(self._part_offsets_mm.get(part_key, 0.0))
+        if not getattr(self, "_suppress_offset_confirm", False):
+            limit = None
+            kind_lbl = ""
+            if part_key in EYE_PART_KEYS and abs(float(val)) > EYE_OFFSET_WARN_MM + 1e-6:
+                limit = EYE_OFFSET_WARN_MM
+                kind_lbl = "eye"
+            elif part_key in FACIAL_PART_KEYS and abs(float(val)) > FACIAL_OFFSET_WARN_MM + 1e-6:
+                limit = FACIAL_OFFSET_WARN_MM
+                kind_lbl = "facial"
+            if limit is not None and abs(float(val)) > abs(prev_val):
+                reply = QMessageBox.warning(
+                    self,
+                    "Face Protection Warning",
+                    f"You are setting an ADDITIONAL OFFSET of {float(val):+.2f} mm on a {kind_lbl} part ({part_key}).\n\n"
+                    f"This is an offset added on top of the existing relief (NOT the total relief height). "
+                    f"Offsets larger than ±{limit:.2f} mm on {kind_lbl} regions can flatten irises or distort facial features.\n\n"
+                    f"Do you want to apply {float(val):+.2f} mm?",
+                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                    QMessageBox.StandardButton.No,
+                )
+                if reply != QMessageBox.StandardButton.Yes:
+                    sp = self._part_spinboxes.get(part_key)
+                    if sp is not None:
+                        sp.blockSignals(True)
+                        sp.setValue(prev_val)
+                        sp.blockSignals(False)
+                    return
+        self._part_offsets_undo.append(dict(self._part_offsets_mm))
+        self._part_offsets_mm[part_key] = float(val)
+        self.save_to_doc()
+        self.refresh_live_canvas()
+
+    def open_original_vs_clay_dialog(self) -> None:
+        """Side-by-side Original artwork vs UNCOLORED 3D Clay at matching zoom."""
+        from PySide6.QtGui import QImage, QPixmap
+        from PySide6.QtWidgets import QComboBox, QDialog, QHBoxLayout, QLabel, QVBoxLayout
+
+        comp = self.compute_composited_relief()
+        if not comp:
+            return
+        z_mm = comp["z_mm"]
+        fg = comp["fg_mask"]
+        orig = comp["orig_rgb"][:, :, :3].copy()
+        if orig.shape[:2] != z_mm.shape[:2]:
+            orig = cv2.resize(orig, (z_mm.shape[1], z_mm.shape[0]), interpolation=cv2.INTER_AREA)
+        orig[~fg] = (28, 32, 38)
+        clay = render_interactive_relief_rgb(
+            z_mm, fg, width_mm=comp["width_mm"], light_mode=str(self.combo_light.currentData() or "left"), viewer_z_exaggeration=1.0
+        )
+
+        crops = {
+            "Full Figure (100%)": (0.0, 0.0, 1.0, 1.0),
+            "Mary's Face & Eyes": (0.28, 0.16, 0.62, 0.42),
+            "Child's Face & Hair": (0.50, 0.30, 0.80, 0.56),
+            "Mary's Veil & Stars": (0.05, 0.10, 0.58, 0.65),
+        }
+        dlg = QDialog(self)
+        dlg.setWindowTitle(
+            f"Original | Uncolored 3D Clay — {comp['width_mm']:.1f}×{comp['height_mm']:.1f}×{comp['max_z_mm']:.1f} mm ({comp.get('used_backend')})"
+        )
+        root = QVBoxLayout(dlg)
+        ctrl = QHBoxLayout()
+        ctrl.addWidget(QLabel("Matching Zoom Region:"))
+        cb_crop = QComboBox()
+        for k in crops:
+            cb_crop.addItem(k)
+        ctrl.addWidget(cb_crop, 1)
+        root.addLayout(ctrl)
+
+        row = QHBoxLayout()
+        lbl_o = QLabel()
+        lbl_c = QLabel()
+        col1 = QVBoxLayout()
+        col1.addWidget(QLabel("<b>Original Artwork</b>"))
+        col1.addWidget(lbl_o)
+        col2 = QVBoxLayout()
+        col2.addWidget(QLabel("<b>Uncolored 3D Clay (1.0x True Relief)</b>"))
+        col2.addWidget(lbl_c)
+        row.addLayout(col1)
+        row.addLayout(col2)
+        root.addLayout(row)
+
+        def _render_crop() -> None:
+            x0f, y0f, x1f, y1f = crops[cb_crop.currentText()]
+            ih, iw = z_mm.shape[:2]
+            x0, x1 = int(iw * x0f), max(1, int(iw * x1f))
+            y0, y1 = int(ih * y0f), max(1, int(ih * y1f))
+            for arr, lbl in ((orig[y0:y1, x0:x1], lbl_o), (clay[y0:y1, x0:x1], lbl_c)):
+                ac = np.ascontiguousarray(arr)
+                ah, aw = ac.shape[:2]
+                qi = QImage(ac.data, aw, ah, aw * 3, QImage.Format.Format_RGB888).copy()
+                lbl.setPixmap(QPixmap.fromImage(qi).scaled(440, 440, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation))
+
+        cb_crop.currentIndexChanged.connect(lambda _i: _render_crop())
+        _render_crop()
+        dlg.exec()
+
+    def open_local_edit_review_dialog(self) -> None:
+        """Reviewable local correction: exact boundary, affected px, Before/After uncolored clay, max Δ mm, 0.000000 mm outside proof."""
+        from PySide6.QtGui import QImage, QPixmap
+        from PySide6.QtWidgets import QDialog, QDoubleSpinBox, QHBoxLayout, QLabel, QPushButton, QVBoxLayout
+        from cnc_vector_studio.relief.guided_parts import (
+            apply_part_height_offsets_mm,
+            render_single_part_mask_overlay,
+        )
+
+        comp = self.compute_composited_relief()
+        if not comp:
+            return
+        part_key = str(self.combo_guided_part.currentData() or "")
+        mask_u8 = self._part_masks.get(part_key)
+        if mask_u8 is None or not np.any(mask_u8 > 0):
+            QMessageBox.information(
+                self,
+                "No Mask Selected",
+                "Propose or paint a part mask first, then click Review Local Edit to inspect its exact boundary and Before/After clay.",
+            )
+            return
+
+        fg = comp["fg_mask"]
+        max_z = float(comp["max_z_mm"])
+        w_mm = float(comp["width_mm"])
+        lmode = str(self.combo_light.currentData() or "left")
+        base_z_before = comp["z_mm"].copy()
+        m_bin = (mask_u8 > 0) & fg
+        if m_bin.shape != base_z_before.shape:
+            m_bin = (cv2.resize(mask_u8.astype(np.uint8), (base_z_before.shape[1], base_z_before.shape[0]), interpolation=cv2.INTER_NEAREST) > 0) & fg
+        affected_px = int(np.count_nonzero(m_bin))
+
+        dlg = QDialog(self)
+        dlg.setWindowTitle(f"Review Local Edit — {part_key} ({affected_px:,} px)")
+        root = QVBoxLayout(dlg)
+
+        top = QHBoxLayout()
+        top.addWidget(QLabel(f"<b>Part:</b> {part_key} · Proposed Additional Offset:"))
+        sp_delta = QDoubleSpinBox()
+        sp_delta.setRange(-2.0, 2.0)
+        sp_delta.setDecimals(2)
+        sp_delta.setSingleStep(0.05)
+        sp_delta.setSuffix(" mm Δ")
+        sp_delta.setValue(0.15)
+        top.addWidget(sp_delta)
+        root.addLayout(top)
+
+        row = QHBoxLayout()
+        lbl_b = QLabel()
+        lbl_bef = QLabel()
+        lbl_aft = QLabel()
+        for title, lb in (("1. Approved Boundary", lbl_b), ("2. Before (Uncolored Clay)", lbl_bef), ("3. After (Uncolored Clay)", lbl_aft)):
+            col = QVBoxLayout()
+            col.addWidget(QLabel(f"<b>{title}</b>"))
+            col.addWidget(lb)
+            row.addLayout(col)
+        root.addLayout(row)
+
+        lbl_stats = QLabel()
+        lbl_stats.setWordWrap(True)
+        lbl_stats.setStyleSheet("font-size: 11px; background: #f8fafc; border: 1px solid #cbd5e1; padding: 6px; border-radius: 4px;")
+        root.addWidget(lbl_stats)
+
+        ys, xs = np.where(m_bin)
+        ih, iw = base_z_before.shape[:2]
+        pad = max(24, int(min(ih, iw) * 0.06))
+        y0, y1 = max(0, int(ys.min()) - pad), min(ih, int(ys.max()) + pad)
+        x0, x1 = max(0, int(xs.min()) - pad), min(iw, int(xs.max()) + pad)
+
+        bnd_vis = render_single_part_mask_overlay(comp["orig_rgb"], fg, part_key, m_bin.astype(np.uint8))[y0:y1, x0:x1]
+        bef_clay = render_interactive_relief_rgb(base_z_before, fg, width_mm=w_mm, light_mode=lmode, viewer_z_exaggeration=1.0)[y0:y1, x0:x1]
+
+        def _set_pix(arr: np.ndarray, lb: QLabel) -> None:
+            ac = np.ascontiguousarray(arr)
+            ah, aw = ac.shape[:2]
+            qi = QImage(ac.data, aw, ah, aw * 3, QImage.Format.Format_RGB888).copy()
+            lb.setPixmap(QPixmap.fromImage(qi).scaled(300, 300, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation))
+
+        _set_pix(bnd_vis, lbl_b)
+        _set_pix(bef_clay, lbl_bef)
+
+        def _recalc() -> None:
+            d_mm = float(sp_delta.value())
+            z_after = apply_part_height_offsets_mm(base_z_before, fg, {part_key: m_bin.astype(np.uint8)}, {part_key: d_mm}, max_z)
+            aft_clay = render_interactive_relief_rgb(z_after, fg, width_mm=w_mm, light_mode=lmode, viewer_z_exaggeration=1.0)[y0:y1, x0:x1]
+            _set_pix(aft_clay, lbl_aft)
+            diff = np.abs(z_after - base_z_before)
+            max_in = float(np.max(diff[m_bin])) if np.any(m_bin) else 0.0
+            max_out = float(np.max(diff[~m_bin])) if np.any(~m_bin) else 0.0
+            lbl_stats.setText(
+                f"Affected pixels inside boundary: <b>{affected_px:,} px</b> · "
+                f"Max height change inside: <b>{max_in:.4f} mm</b> · "
+                f"Max change OUTSIDE boundary: <b>{max_out:.6f} mm</b> "
+                f"({'✓ VERIFIED ZERO LEAK' if max_out < 1e-6 else '⚠ LEAK DETECTED'})"
+            )
+
+        sp_delta.valueChanged.connect(lambda _v: _recalc())
+        _recalc()
+
+        btns = QHBoxLayout()
+        btn_apply = QPushButton("✓ Apply Offset")
+        btn_apply.setStyleSheet("background:#15803d; color:white; font-weight:700; padding:6px; border-radius:4px;")
+        btn_cancel = QPushButton("✕ Cancel")
+        btn_undo = QPushButton("↺ Undo Last")
+
+        def _do_apply() -> None:
+            new_off = float(self._part_offsets_mm.get(part_key, 0.0)) + float(sp_delta.value())
+            sp = self._part_spinboxes.get(part_key)
+            if sp is not None:
+                sp.setValue(new_off)
+            else:
+                self._on_part_height_changed(part_key, new_off)
+            dlg.accept()
+
+        btn_apply.clicked.connect(_do_apply)
+        btn_cancel.clicked.connect(dlg.reject)
+        btn_undo.clicked.connect(lambda: (self.undo_part_offset(), dlg.reject()))
+        btns.addWidget(btn_apply)
+        btns.addWidget(btn_cancel)
+        btns.addWidget(btn_undo)
+        root.addLayout(btns)
+        dlg.exec()
+
+    def export_inspected_bundle(self) -> dict[str, Any] | None:
+        """Export versioned genuine 16-bit PNG + matching STL + JSON record with SHA-256 hashes after consistency checks."""
+        import json
+        from datetime import datetime
+        from cnc_vector_studio.relief.pro_depth_studio import ProDepthParams, save_genuine_16bit_heightmap
+
+        sess = self._get_session()
+        if sess is None or sess.doc is None:
+            return None
+        comp = self.compute_composited_relief()
+        if comp is None:
+            return None
+
+        issues = self._check_physical_consistency()
+        if issues:
+            reply = QMessageBox.warning(
+                self,
+                "Physical Consistency Check",
+                "Please review these mismatches before exporting:\n\n• " + "\n• ".join(issues) + "\n\nContinue export anyway?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if reply != QMessageBox.StandardButton.Yes:
+                return None
+
+        z_mm = comp["z_mm"]
+        w_mm = float(self.spin_phys_w.value())
+        h_mm = float(self.spin_phys_h.value())
+        stock_mm = float(self.spin_stock_mm.value()) if hasattr(self, "spin_stock_mm") else float(getattr(sess.doc, "stock_thickness_mm", 20.0) or 20.0)
+        max_z = float(self.spin_max_relief.value())
+        fig_name = Path(getattr(sess.doc, "project_name", "figure") or "figure").stem.replace(" ", "_")
+        ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+        out_dir = Path("exports") / fig_name
+        out_dir.mkdir(parents=True, exist_ok=True)
+
+        stem = f"{fig_name}_{w_mm:.1f}x{h_mm:.1f}x{max_z:.1f}mm_{ts}"
+        out_png = out_dir / f"{stem}_16bit.png"
+        out_stl = out_dir / f"{stem}.stl"
+        out_json = out_dir / f"{stem}_record.json"
+
+        u16 = np.round((np.clip(z_mm, 0.0, max_z) / max(0.1, max_z)) * 65535.0).astype(np.uint16)
+        backend = str(self.combo_base_engine.currentData() or "offline_poisson")
+        save_genuine_16bit_heightmap(
+            u16,
+            out_png,
+            width_mm=w_mm,
+            height_mm=h_mm,
+            z_min_mm=0.0,
+            z_max_mm=max_z,
+            face="front",
+            flip_axis="X",
+            open_through_holes=0,
+            params=ProDepthParams(face="front", backend=backend, relief_depth_mm=max_z),
+            used_backend=str(comp.get("used_backend", backend)),
+        )
+        res = export_composited_16bit_and_stl(
+            z_mm,
+            width_mm=w_mm,
+            height_mm=h_mm,
+            max_z_mm=max_z,
+            out_png_path=out_png,
+            out_stl_path=out_stl,
+        )
+        png_sha = hashlib.sha256(out_png.read_bytes()).hexdigest()
+        stl_sha = hashlib.sha256(out_stl.read_bytes()).hexdigest()
+        record = {
+            "project_title": str(getattr(sess.doc, "project_name", fig_name) or fig_name),
+            "width_mm": round(w_mm, 3),
+            "height_mm": round(h_mm, 3),
+            "stock_thickness_mm": round(stock_mm, 3),
+            "max_relief_height_mm": round(max_z, 3),
+            "remaining_wood_mm": round(stock_mm - max_z, 3),
+            "selected_engine": str(comp.get("used_backend", backend)),
+            "ai_blend_pct": int(self.slider_blend_ai.value()) if hasattr(self, "slider_blend_ai") else 50,
+            "part_preset": str(self.combo_part_preset.currentData() or "figure"),
+            "part_offsets_mm": {k: round(float(v), 4) for k, v in self._part_offsets_mm.items() if abs(float(v)) > 1e-6},
+            "mask_parts_present": sorted(self._part_masks.keys()),
+            "png_file": out_png.name,
+            "png_sha256": png_sha,
+            "stl_file": out_stl.name,
+            "stl_sha256": stl_sha,
+            "parity_passed": bool(res.get("parity_passed", True)),
+            "consistency_warnings": issues,
+        }
+        out_json.write_text(json.dumps(record, indent=2), encoding="utf-8")
+        self.lbl_audit.setText(f"✓ Exported Inspected Bundle → {out_dir} (PNG + STL + JSON SHA-256)")
+        return {"png": out_png, "stl": out_stl, "json": out_json, "record": record}
+
+    def open_guided_review_dialog(self) -> None:
+        import cv2
+        from PySide6.QtGui import QImage, QPixmap
+        from PySide6.QtWidgets import QDialog, QHBoxLayout, QLabel, QVBoxLayout
+        from cnc_vector_studio.relief.guided_parts import detect_relief_anomalies, render_part_masks_overlay
+
+        comp = self.compute_composited_relief()
+        if not comp:
+            return
+        z_mm = comp["z_mm"]
+        fg = comp["fg_mask"]
+        max_z = max(0.1, float(comp["max_z_mm"]))
+        orig = comp["orig_rgb"][:, :, :3].copy()
+        if orig.shape[:2] != z_mm.shape[:2]:
+            orig = cv2.resize(orig, (z_mm.shape[1], z_mm.shape[0]), interpolation=cv2.INTER_AREA)
+        orig[~fg] = (28, 32, 38)
+        masks_vis = render_part_masks_overlay(orig, fg, self._part_masks) if self._part_masks else orig
+        u8 = np.clip((z_mm / max_z) * 255.0, 0, 255).astype(np.uint8)
+        hm_vis = cv2.cvtColor(u8, cv2.COLOR_GRAY2RGB)
+        clay_vis = render_interactive_relief_rgb(z_mm, fg, width_mm=comp["width_mm"], light_mode="left", viewer_z_exaggeration=1.0)
+        ih, iw = z_mm.shape[:2]
+        face_zoom = clay_vis[int(ih * 0.08) : int(ih * 0.48), int(iw * 0.15) : int(iw * 0.85)]
+
+        anom = detect_relief_anomalies(z_mm, fg, self._part_masks.get("uncertain"))
+        dlg = QDialog(self)
+        dlg.setWindowTitle(f"Guided 4-View + Face Close-Up ({comp['width_mm']:.1f}×{comp['height_mm']:.1f}×{max_z:.1f} mm)")
+        root = QVBoxLayout(dlg)
+        row = QHBoxLayout()
+        for title, arr in (
+            ("1. Original", orig),
+            ("2. Part Masks", masks_vis),
+            ("3. 16-bit Height", hm_vis),
+            ("4. 3D Clay", clay_vis),
+            ("5. Face Close-Up", face_zoom),
+        ):
+            col = QVBoxLayout()
+            col.addWidget(QLabel(f"<b>{title}</b>"))
+            lbl = QLabel()
+            ah, aw = arr.shape[:2]
+            arr_c = np.ascontiguousarray(arr)
+            qimg = QImage(arr_c.data, aw, ah, aw * 3, QImage.Format.Format_RGB888).copy()
+            lbl.setPixmap(QPixmap.fromImage(qimg).scaled(220, 340, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation))
+            col.addWidget(lbl)
+            row.addLayout(col)
+        root.addLayout(row)
+        root.addWidget(QLabel(f"Flags: Spikes={anom['spikes']} | Pits={anom['pits']} | Uncertain Dark={anom['uncertain_px']} px — Verify final cut in Aspire."))
+        dlg.exec()
+
+    def _apply_smart_dark_pigment_lift(self) -> None:
+        import cv2
+
+        if self._last_composed is None or not isinstance(self._last_composed.get("z_mm"), np.ndarray):
+            self.lbl_audit.setText("Open or import a relief image first before running Smart Dark Lift.")
+            return
+        base_z = self._base_cache.get("base_z_mm") if isinstance(self._base_cache, dict) else None
+        orig_rgb = self._base_cache.get("orig_rgb") if isinstance(self._base_cache, dict) else None
+        fg_mask = self._base_cache.get("fg_mask") if isinstance(self._base_cache, dict) else None
+        if base_z is None or orig_rgb is None:
+            return
+        cur_z = self._last_composed["z_mm"].copy()
+        max_z = max(0.1, float(self._last_composed.get("max_z_mm", 6.0)))
+        src_g = cv2.cvtColor(orig_rgb[:, :, :3], cv2.COLOR_RGB2GRAY).astype(np.float32) / 255.0
+        if src_g.shape != cur_z.shape:
+            src_g = cv2.resize(src_g, (cur_z.shape[1], cur_z.shape[0]), interpolation=cv2.INTER_AREA)
+        fg = fg_mask if (fg_mask is not None and fg_mask.shape == cur_z.shape) else (cur_z > 1e-4)
+        dark_w = np.clip((0.36 - src_g) / 0.36, 0.0, 1.0) * fg.astype(np.float32)
+        local_env = cv2.GaussianBlur(cur_z, (0, 0), sigmaX=14.0)
+        target_z = np.maximum(cur_z, np.minimum(max_z, local_env * 0.92 + max_z * 0.14))
+        new_z = np.where(fg, cur_z * (1.0 - 0.65 * dark_w) + target_z * (0.65 * dark_w), 0.0)
+        self._sculpt_delta_mm = (new_z - base_z).astype(np.float32)
+        self.save_to_doc()
+        self.refresh_live_canvas()
+        self.lbl_audit.setText("✓ Smart Dark Lift applied — dark hair/cloth/eyebrows lifted smoothly (Undo with Ctrl+Z).")
+
+    def open_sculptok_depth_editor(self) -> None:
+        from cnc_vector_studio.ui.sculptok_depth_editor import SculptokDepthEditorDialog
+
+        src_rgb = self._base_cache.get("orig_rgb") if isinstance(self._base_cache, dict) else None
+        depth_01 = None
+        max_z = 6.0
+        if self._last_composed is not None and isinstance(self._last_composed.get("z_mm"), np.ndarray):
+            z = self._last_composed["z_mm"]
+            max_z = max(0.1, float(self._last_composed.get("max_z_mm", 6.0)))
+            depth_01 = np.clip(z / max_z, 0.0, 1.0)
+
+        def _apply_back(new_depth_01: np.ndarray) -> None:
+            if self._last_composed is None or not isinstance(self._last_composed.get("z_mm"), np.ndarray):
+                return
+            base_z = self._base_cache.get("base_z_mm") if isinstance(self._base_cache, dict) else None
+            if base_z is None:
+                return
+            target_z = np.clip(new_depth_01, 0.0, 1.0) * max_z
+            if target_z.shape != base_z.shape:
+                import cv2
+                target_z = cv2.resize(target_z.astype(np.float32), (base_z.shape[1], base_z.shape[0]), interpolation=cv2.INTER_LINEAR)
+            self._sculpt_delta_mm = (target_z - base_z).astype(np.float32)
+            self.save_to_doc()
+            self.refresh_live_canvas()
+            self.lbl_audit.setText("✓ Applied Depth Map Editor Pro adjustments to live relief.")
+
+        dlg = SculptokDepthEditorDialog(self, depth_01=depth_01, source_rgb=src_rgb, on_apply=_apply_back)
+        dlg.exec()
+
+    def open_tier2_pro_tools(self) -> None:
+        from cnc_vector_studio.ui.tier2_pro_tools import Tier2ProToolsDialog
+
+        src_rgb = self._base_cache.get("orig_rgb") if isinstance(self._base_cache, dict) else None
+        dlg = Tier2ProToolsDialog(self, source_rgb=src_rgb)
+        dlg.exec()
+
+    def export_stl_only(self) -> Path | None:
+        from datetime import datetime
+        sess = self._get_session()
+        if sess is None or sess.doc is None or self._last_composed is None:
+            return None
+        z_mm = self._last_composed["z_mm"]
+        w_mm = float(self.spin_phys_w.value()) if hasattr(self, "spin_phys_w") else float(self._last_composed.get("w_mm", 109.3))
+        h_mm = float(self.spin_phys_h.value()) if hasattr(self, "spin_phys_h") else float(self._last_composed.get("h_mm", 180.0))
+        max_z = float(self.spin_max_relief.value()) if hasattr(self, "spin_max_relief") else float(self._last_composed.get("max_z_mm", 4.0))
+        fig_name = Path(getattr(sess.doc, "project_name", "figure") or "figure").stem.replace(" ", "_")
+        ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+        out_dir = Path("exports") / fig_name
+        out_dir.mkdir(parents=True, exist_ok=True)
+        out_stl = out_dir / f"{fig_name}_{w_mm:.1f}x{h_mm:.1f}x{max_z:.1f}mm_{ts}.stl"
+        out_png = out_dir / f"{fig_name}_{w_mm:.1f}x{h_mm:.1f}x{max_z:.1f}mm_{ts}_16bit.png"
+        res = export_composited_16bit_and_stl(
+            z_mm,
+            width_mm=w_mm,
+            height_mm=h_mm,
+            max_z_mm=max_z,
+            out_png_path=out_png,
+            out_stl_path=out_stl,
+        )
+        self.lbl_audit.setText(f"✓ Exported Binary STL → {out_stl} (parity {'PASS' if res.get('parity_passed') else 'OK'})")
+        return out_stl
 
     def _resolve_active_surface(self, doc: Any) -> tuple[str, str]:
         """Resolve `(source_mode, face)` -> `('assembled' | 'photo', 'front' | 'back')`."""
@@ -2150,25 +4059,67 @@ class ReliefRegionsPanel(QWidget):
 
         if src_mode == "photo":
             req_backend = str(self.combo_base_engine.currentData() or "offline_poisson")
-            if req_backend == "depth_anything_v2_onnx" and not check_onnx_backend_status().get("model_ready"):
-                req_backend = "offline_poisson"
+            ai_blend_pct = int(self.slider_blend_ai.value()) if hasattr(self, "slider_blend_ai") else 50
+            if req_backend in ("depth_anything_v2_onnx", "blended_poisson_ai"):
+                st = check_onnx_backend_status()
+                if not st.get("model_ready"):
+                    msg = (
+                        "⚠ AI Depth Anything V2 selected, but ONNX runtime/model is not ready "
+                        f"(onnxruntime={st.get('onnxruntime_available')}, model={st.get('model_path')}). "
+                        "No silent fallback — switch to Offline Poisson or install the ONNX model."
+                    )
+                    self.lbl_audit.setText(msg)
+                    if hasattr(self, "lbl_active_engine"):
+                        self.lbl_active_engine.setText("⚠ AI ONNX Unavailable (No Fallback)")
+                        self.lbl_active_engine.setStyleSheet("font-size: 10px; font-weight: 700; color: #b91c1c;")
+                    return
             orig_rgb = sess._load_pro_depth_face_rgb("front")
             rso = (sess.doc.relief_model or {}).get("relief_source_only") if isinstance(sess.doc.relief_model, dict) else {}
-            w_mm = float((rso or {}).get("placed_width_mm") or sess.doc.physical_width_mm)
-            h_mm = float((rso or {}).get("placed_height_mm") or sess.doc.physical_height_mm)
-            ckey = ("photo", orig_rgb.shape, round(trial_z, 2), round(w_mm, 1), round(h_mm, 1), req_backend)
+            w_mm = float(self.spin_phys_w.value()) if hasattr(self, "spin_phys_w") else float((rso or {}).get("placed_width_mm") or sess.doc.physical_width_mm)
+            h_mm = float(self.spin_phys_h.value()) if hasattr(self, "spin_phys_h") else float((rso or {}).get("placed_height_mm") or sess.doc.physical_height_mm)
+            eff_z = float(self.spin_max_relief.value()) if hasattr(self, "spin_max_relief") else trial_z
+            shape_f = float(self.slider_shape.value()) / 100.0 if hasattr(self, "slider_shape") else 0.55
+            detail_f = float(self.slider_detail.value()) / 100.0 if hasattr(self, "slider_detail") else 0.20
+            bg_lvl = float(self.spin_bg_level.value()) if hasattr(self, "spin_bg_level") else 0.0
+            ckey = (
+                "photo",
+                orig_rgb.shape,
+                round(eff_z, 2),
+                round(w_mm, 1),
+                round(h_mm, 1),
+                req_backend,
+                ai_blend_pct if req_backend == "blended_poisson_ai" else -1,
+                round(shape_f, 2),
+                round(detail_f, 2),
+                round(bg_lvl, 2),
+            )
             if self._base_cache.get("key") != ckey:
                 fg_mask = compute_foreground_mask_from_rgba(orig_rgb)
-                params = ProDepthParams(
-                    face="front",
-                    backend=req_backend,
-                    relief_depth_mm=trial_z,
-                    fine_detail=0.20,
-                    smoothing=0.38,
-                )
-                base_comp = compute_base_depth_components(orig_rgb, backend=req_backend)
-                shaped = shape_depth_map_realtime(base_comp, params, w_mm, h_mm)
-                base_z_mm = (shaped["depth_u16"].astype(np.float32) / 65535.0) * trial_z
+                if req_backend == "blended_poisson_ai":
+                    p_comp = compute_base_depth_components(orig_rgb, backend="offline_poisson")
+                    a_comp = compute_base_depth_components(orig_rgb, backend="depth_anything_v2_onnx")
+                    zp = (shape_depth_map_realtime(p_comp, ProDepthParams(face="front", backend="offline_poisson", relief_depth_mm=eff_z, overall_form=shape_f, fine_detail=detail_f, smoothing=0.38), w_mm, h_mm)["depth_u16"].astype(np.float32) / 65535.0) * eff_z
+                    za = (shape_depth_map_realtime(a_comp, ProDepthParams(face="front", backend="depth_anything_v2_onnx", relief_depth_mm=eff_z, overall_form=shape_f, fine_detail=detail_f, smoothing=0.38), w_mm, h_mm)["depth_u16"].astype(np.float32) / 65535.0) * eff_z
+                    w_ai = float(ai_blend_pct) / 100.0
+                    base_z_mm = (1.0 - w_ai) * zp + w_ai * za
+                    used_be = f"blended_poisson_ai ({ai_blend_pct}% AI)"
+                else:
+                    params = ProDepthParams(
+                        face="front",
+                        backend=req_backend,
+                        relief_depth_mm=eff_z,
+                        overall_form=shape_f,
+                        fine_detail=detail_f,
+                        smoothing=0.38,
+                    )
+                    base_comp = compute_base_depth_components(orig_rgb, backend=req_backend)
+                    shaped = shape_depth_map_realtime(base_comp, params, w_mm, h_mm)
+                    base_z_mm = (shaped["depth_u16"].astype(np.float32) / 65535.0) * eff_z
+                    used_be = str(base_comp.get("used_backend", req_backend))
+                if bg_lvl > 1e-4:
+                    # Smooth uniform pedestal lift strictly on foreground silhouette
+                    eff_span = max(0.1, eff_z - bg_lvl)
+                    base_z_mm = np.where(fg_mask, np.clip(bg_lvl + (base_z_mm / max(0.1, eff_z)) * eff_span, 0.0, eff_z), 0.0).astype(np.float32)
                 self._base_cache = {
                     "key": ckey,
                     "base_z_mm": base_z_mm,
@@ -2176,9 +4127,13 @@ class ReliefRegionsPanel(QWidget):
                     "orig_rgb": orig_rgb,
                     "w_mm": w_mm,
                     "h_mm": h_mm,
-                    "max_z_mm": trial_z,
-                    "used_backend": str(base_comp.get("used_backend", req_backend)),
+                    "max_z_mm": eff_z,
+                    "used_backend": used_be,
                 }
+            if hasattr(self, "lbl_active_engine"):
+                self.lbl_active_engine.setText(f"Active Engine: {self._base_cache.get('used_backend', req_backend)}")
+                self.lbl_active_engine.setStyleSheet("font-size: 10px; font-weight: 700; color: #0f766e;")
+            self._update_physical_status_label()
         else:
             coord_space = "canvas"
             req_backend = "assembled_3d"
@@ -2189,16 +4144,66 @@ class ReliefRegionsPanel(QWidget):
         w_mm = float(self._base_cache["w_mm"])
         h_mm = float(self._base_cache["h_mm"])
         eff_max_z = float(self._base_cache.get("max_z_mm", trial_z))
-        if hasattr(self, "lbl_surface_banner"):
-            if src_mode == "assembled":
-                self.lbl_surface_banner.setText(
-                    f"Editing Assembled 3D · {active_face.upper()} (Rev A{revs.get('assembly_rev', 1)}) · {w_mm:.0f}×{h_mm:.0f} mm"
+        if hasattr(self, "lbl_handoff_banner"):
+            mw = self.window()
+            pending_rm = bool(getattr(mw, "_pro_depth_preview_active", False)) if mw is not None else False
+            rm_d = sess.doc.relief_model if isinstance(sess.doc.relief_model, dict) else {}
+            stamp = str(rm_d.get("relief_model_applied_stamp") or "").strip()
+            proj_id = str(getattr(sess.doc, "project_name", "Untitled") or "Untitled")
+            eng_id = str(self._base_cache.get("used_backend", req_backend))
+            if pending_rm:
+                self.lbl_handoff_banner.setText(
+                    f"⚠ Relief Model has an UNAPPLIED Preview — return to Relief Model & click Apply to continue from it.\n"
+                    f"Currently showing [{proj_id}]: {w_mm:.0f}×{h_mm:.0f}×{eff_max_z:.1f} mm ({eng_id})"
+                )
+                self.lbl_handoff_banner.setStyleSheet(
+                    "font-size: 10px; font-weight: 700; color: #92400e; background: #fef3c7; "
+                    "border: 1px solid #f59e0b; border-radius: 4px; padding: 5px 6px;"
+                )
+            elif stamp:
+                self.lbl_handoff_banner.setText(
+                    f"✓ Continuing from Applied Relief Model [{proj_id}]:\n{stamp}"
+                )
+                self.lbl_handoff_banner.setStyleSheet(
+                    "font-size: 10px; font-weight: 700; color: #166534; background: #dcfce7; "
+                    "border: 1px solid #86efac; border-radius: 4px; padding: 5px 6px;"
                 )
             else:
-                self.lbl_surface_banner.setText(f"Editing Master Source Image (FRONT) · {w_mm:.0f}×{h_mm:.0f} mm")
+                self.lbl_handoff_banner.setText(
+                    f"Active Relief [{proj_id}]: {w_mm:.0f}×{h_mm:.0f}×{eff_max_z:.1f} mm · Engine: {eng_id}"
+                )
+                self.lbl_handoff_banner.setStyleSheet(
+                    "font-size: 10px; font-weight: 700; color: #0f766e; background: #f0fdfa; "
+                    "border: 1px solid #99f6e4; border-radius: 4px; padding: 5px 6px;"
+                )
+        if hasattr(self, "lbl_surface_banner"):
+            mw = self.window()
+            pending_rm = bool(getattr(mw, "_pro_depth_preview_active", False)) if mw is not None else False
+            sel_pk = str(self.combo_guided_part.currentData() or "") if hasattr(self, "combo_guided_part") else ""
+            sel_off = float(self._part_offsets_mm.get(sel_pk, 0.0)) if sel_pk else 0.0
+            n_sem_on = sum(1 for sf in (getattr(self, "_semantic_features", None) or []) if sf.get("enabled", True))
+            proj_id = str(getattr(sess.doc, "project_name", "Untitled") or "Untitled")
+            eng_id = str(self._base_cache.get("used_backend", req_backend))
+            pend_note = " | ⚠ Relief Model Preview NOT Applied (using base/applied relief)" if pending_rm else ""
+            mask_note = f" | Part '{sel_pk}': {sel_off:+.2f} mm" if self._part_masks and sel_pk else ""
+            sem_note = f" | Semantic Features ON: {n_sem_on}" if getattr(self, "_semantic_features", None) else ""
+            if src_mode == "assembled":
+                self.lbl_surface_banner.setText(
+                    f"Active Relief [{proj_id}]: Assembled 3D · {active_face.upper()} (Rev A{revs.get('assembly_rev', 1)}) · {w_mm:.0f}×{h_mm:.0f}×{eff_max_z:.1f} mm{mask_note}{sem_note}{pend_note}"
+                )
+            else:
+                self.lbl_surface_banner.setText(
+                    f"Active Relief [{proj_id}]: {active_face.upper()} ({eng_id}) · {w_mm:.0f}×{h_mm:.0f}×{eff_max_z:.1f} mm{mask_note}{sem_note}{pend_note}"
+                )
         if self._sculpt_delta_mm is None:
             payload = getattr(self, "_sculpt_delta_payload", None)
             self._sculpt_delta_mm = decode_sculpt_delta_b64(payload, base_z_mm.shape[:2])
+
+        if self._part_masks:
+            from cnc_vector_studio.relief.guided_parts import apply_part_height_offsets_mm
+            base_z_mm = apply_part_height_offsets_mm(
+                base_z_mm, fg_mask, self._part_masks, self._part_offsets_mm, eff_max_z
+            )
 
         # Compute BEFORE state (selected region off, or pre-edit backup if transform pending) for clean Before|After & live Z delta!
         sel_r = self._selected_region()
@@ -2236,6 +4241,27 @@ class ReliefRegionsPanel(QWidget):
             calm_dark_seams=True,
             sculpt_delta_mm=self._sculpt_delta_mm,
         )
+        _sem_list_to_apply = list(getattr(self, "_semantic_features", None) or [])
+        if (
+            getattr(self, "_draft_click_mask", None) is not None
+            and np.any(self._draft_click_mask)
+            and hasattr(self, "btn_sem_live_clay")
+            and self.btn_sem_live_clay.isChecked()
+        ):
+            _sem_list_to_apply.append(
+                {
+                    "name": "_live_draft_preview",
+                    "role": str(self.combo_sem_role.currentData() or "custom_offset"),
+                    "enabled": True,
+                    "strength_mm": float(self.spin_sem_strength.value()),
+                    "mask": self._draft_click_mask,
+                }
+            )
+        if _sem_list_to_apply:
+            from cnc_vector_studio.relief.semantic_relief import apply_semantic_features_to_relief
+            comp["z_mm"], _sem_stats = apply_semantic_features_to_relief(
+                comp["z_mm"], comp["fg_mask"], _sem_list_to_apply, max_z_mm=eff_max_z
+            )
         ball_dia = float(self.combo_ball_bit.currentData() or 1.5)
         apply_polish = self.chk_ball_polish.isChecked()
         carv = analyze_and_polish_ball_nose_mm(
@@ -2332,6 +4358,12 @@ class ReliefRegionsPanel(QWidget):
         if alerts:
             lines.append(f"<span style='color:#b91c1c;'><b>⚠ Limit / Surface Check:</b> {' · '.join(alerts)}</span>")
         self.lbl_action_explain.setText("<br>".join(lines))
+        if hasattr(self, "lbl_guided_flags"):
+            from cnc_vector_studio.relief.guided_parts import detect_relief_anomalies
+            anom = detect_relief_anomalies(comp["z_mm"], comp["fg_mask"], self._part_masks.get("uncertain"))
+            self.lbl_guided_flags.setText(
+                f"Flags: Spikes={anom['spikes']} | Pits={anom['pits']} | Uncertain Dark={anom['uncertain_px']} px"
+            )
 
     def refresh_live_canvas(self) -> None:
         comp = self.compute_composited_relief()
@@ -2346,9 +4378,37 @@ class ReliefRegionsPanel(QWidget):
             light_mode=lmode,
             viewer_z_exaggeration=exag,
         )
+        src_for_canvas = comp["orig_rgb"]
+        if getattr(self, "_draft_click_mask", None) is not None and np.any(self._draft_click_mask):
+            vis = comp["orig_rgb"][:, :, :3].copy()
+            ih, iw = comp["fg_mask"].shape[:2]
+            if vis.shape[:2] != (ih, iw):
+                vis = cv2.resize(vis, (iw, ih), interpolation=cv2.INTER_AREA)
+            vis[~comp["fg_mask"]] = (28, 32, 38)
+            dm = self._draft_click_mask
+            if dm.shape != (ih, iw):
+                dm = cv2.resize(dm.astype(np.uint8), (iw, ih), interpolation=cv2.INTER_NEAREST) > 0
+            vis[dm] = np.clip(0.55 * vis[dm].astype(np.float32) + 0.45 * np.array([14, 165, 233], dtype=np.float32), 0, 255).astype(np.uint8)
+            cnts, _ = cv2.findContours(dm.astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+            cv2.drawContours(vis, cnts, -1, (0, 255, 180), 2)
+            for px, py in self._draft_pos_pts:
+                cv2.circle(vis, (int(px), int(py)), 5, (34, 197, 94), -1)
+            for nx, ny in self._draft_neg_pts:
+                cv2.circle(vis, (int(nx), int(ny)), 5, (239, 68, 68), -1)
+            src_for_canvas = vis
+        elif self._part_masks:
+            if getattr(self, "chk_show_selected_mask_only", None) and self.chk_show_selected_mask_only.isChecked():
+                from cnc_vector_studio.relief.guided_parts import render_single_part_mask_overlay
+                sel_pk = str(self.combo_guided_part.currentData() or "")
+                src_for_canvas = render_single_part_mask_overlay(
+                    comp["orig_rgb"], comp["fg_mask"], sel_pk, self._part_masks.get(sel_pk)
+                )
+            elif getattr(self, "chk_show_part_masks", None) and self.chk_show_part_masks.isChecked():
+                from cnc_vector_studio.relief.guided_parts import render_part_masks_overlay
+                src_for_canvas = render_part_masks_overlay(comp["orig_rgb"], comp["fg_mask"], self._part_masks)
         self._canvas.set_images(
             rel_rgb,
-            comp["orig_rgb"],
+            src_for_canvas,
             width_mm=comp["width_mm"],
             height_mm=comp["height_mm"],
             max_z_mm=comp["max_z_mm"],

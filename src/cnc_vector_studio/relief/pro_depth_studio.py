@@ -272,8 +272,15 @@ def compute_base_depth_components(
     if backend == "depth_anything_v2_onnx":
         mpath = onnx_model_path or str(get_default_onnx_cache_path())
         ai_depth = _estimate_ai_depth_onnx(rgb, mpath)
-        if ai_depth is not None:
-            used_backend = "depth_anything_v2_onnx"
+        if ai_depth is None:
+            status = check_onnx_backend_status(mpath)
+            raise RuntimeError(
+                "AI Depth Anything V2 ONNX was selected, but could not run "
+                f"(onnxruntime_available={status.get('onnxruntime_available')}, "
+                f"model_ready={status.get('model_ready')}, model_path={status.get('model_path')}). "
+                "Refusing to silently fall back to offline_poisson."
+            )
+        used_backend = "depth_anything_v2_onnx"
 
     if ai_depth is not None:
         # Blend AI visual depth (macro structure) with convex dome & Poisson continuity
@@ -490,9 +497,10 @@ def save_genuine_16bit_heightmap(
     out_p.parent.mkdir(parents=True, exist_ok=True)
     # Write genuine 16-bit single-channel PNG via OpenCV (preserves exact uint16 values)
     arr16 = np.ascontiguousarray(depth_u16, dtype=np.uint16)
-    ok = cv2.imwrite(str(out_p), arr16)
+    ok, enc_buf = cv2.imencode(".png", arr16)
     if not ok:
-        raise RuntimeError(f"Failed to write 16-bit PNG: {out_p}")
+        raise RuntimeError(f"Failed to encode 16-bit PNG: {out_p}")
+    out_p.write_bytes(enc_buf.tobytes())
 
     meta = {
         "format": "16-bit grayscale PNG (0..65535)",

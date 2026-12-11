@@ -554,6 +554,18 @@ class ReliefRegionSculptCanvas(QWidget):
             dx = avail.left() + (avail.width() - scaled.width()) // 2
             dy = avail.top() + (avail.height() - scaled.height()) // 2
             p.drawPixmap(dx, dy, scaled)
+            if getattr(self, "show_3d_grid", False):
+                p.save()
+                p.setPen(QPen(QColor(226, 232, 240, 75), 1, Qt.PenStyle.DotLine))
+                for step in range(1, 10):
+                    gx = dx + int(scaled.width() * step / 10)
+                    gy = dy + int(scaled.height() * step / 10)
+                    p.drawLine(gx, dy, gx, dy + scaled.height())
+                    p.drawLine(dx, gy, dx + scaled.width(), gy)
+                p.setPen(QPen(QColor(56, 189, 248, 160), 1, Qt.PenStyle.DashLine))
+                p.drawLine(dx + scaled.width() // 2, dy, dx + scaled.width() // 2, dy + scaled.height())
+                p.drawLine(dx, dy + scaled.height() // 2, dx + scaled.width(), dy + scaled.height() // 2)
+                p.restore()
         else:
             r = self._image_rect()
             if self.view_mode == "source" and self._source_pm and not self._source_pm.isNull():
@@ -879,6 +891,14 @@ class ReliefRegionSculptCanvas(QWidget):
                 return
             if self.mode == "select" and self.transform_pending:
                 self.region_transform_cancel_requested.emit()
+                event.accept()
+                return
+            if self.mode == "edit_nodes" or self._selected_region_id is not None:
+                self._selected_region_id = None
+                self._selected_vertex_idx = -1
+                self.set_mode("select")
+                self.region_selected.emit("")
+                self.update()
                 event.accept()
                 return
         super().keyPressEvent(event)
@@ -1279,6 +1299,7 @@ class ReliefRegionSculptCanvas(QWidget):
             self._is_orbiting = False
             self._orbit_last = None
             self.setCursor(Qt.CursorShape.OpenHandCursor if self.view_mode == "orbit_3d" else Qt.CursorShape.ArrowCursor)
+            self.orbit_angles_changed.emit(self.orbit_yaw_deg, self.orbit_pitch_deg)
         if self._is_panning:
             self._is_panning = False
             self._pan_last = None

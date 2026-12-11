@@ -675,6 +675,11 @@ class ToolpathPreviewSession:
             elif self.color_mode == "material":
                 # Slightly richer/warmer inner wood tone where carved
                 rgb[machined] = rgb[machined] * np.array([0.86, 0.80, 0.72], dtype=np.float32)
+            elif self.color_mode == "painted_surface":
+                # Laminated / Painted Top-Coat: uncut top shows coat color, carved areas reveal natural wood
+                coat = np.array(self.global_fill_rgb, dtype=np.float32)
+                rgb[~machined] = coat
+                rgb[machined] = wood_o[machined] * np.array([0.88, 0.82, 0.74], dtype=np.float32)
             elif self.color_mode == "global_fill":
                 fill = np.array(self.global_fill_rgb, dtype=np.float32)
                 rgb[machined] = fill
@@ -867,3 +872,79 @@ class ToolpathPreviewSession:
         )
         ok, buf = cv2.imencode(".png", img)
         return buf.tobytes() if ok else b""
+
+
+def estimate_acceleration_aware_time_sec(
+    segment_lengths_mm: list[float],
+    feed_mm_min: float,
+    accel_mm_s2: float = 500.0,
+) -> float:
+    """Estimate realistic machining time using trapezoidal velocity profiles (acceleration-aware)."""
+    v_max = max(0.5, float(feed_mm_min) / 60.0)
+    a = max(10.0, float(accel_mm_s2))
+    total_s = 0.0
+    d_ramp = (v_max * v_max) / a  # distance needed to accel to v_max and decel to 0
+    for seg in segment_lengths_mm:
+        d = max(0.0, float(seg))
+        if d <= 1e-6:
+            continue
+        if d >= d_ramp:
+            total_s += (2.0 * v_max / a) + (d - d_ramp) / v_max
+        else:
+            total_s += 2.0 * float(np.sqrt(d / a))
+    return float(total_s)
+
+
+def optimize_pocket_link_retracts(
+    paths: list[list[tuple[float, float]]],
+    stepover_mm: float,
+) -> tuple[list[list[tuple[float, float]]], int]:
+    """Order pocket rings by nearest neighbor and count avoided Z-retracts within 1.5x stepover."""
+    if len(paths) <= 1:
+        return list(paths), 0
+    remaining = [p for p in paths if len(p) >= 2]
+    if not remaining:
+        return [], 0
+    ordered = [remaining.pop(0)]
+    avoided_retracts = 0
+    link_thresh = max(0.5, float(stepover_mm) * 1.5)
+    while remaining:
+        end_x, end_y = ordered[-1][-1]
+        best_i = 0
+        best_d = float("inf")
+        for idx, cand in enumerate(remaining):
+            sx, sy = cand[0]
+            d = float(np.hypot(sx - end_x, sy - end_y))
+            if d < best_d:
+                best_d = d
+                best_i = idx
+        nxt = remaining.pop(best_i)
+        if best_d <= link_thresh:
+            avoided_retracts += 1
+        ordered.append(nxt)
+    return ordered, avoided_retracts
+
+
+def compute_peck_drill_cycles(
+    z_top_mm: float,
+    z_bottom_mm: float,
+    peck_depth_mm: float,
+    retract_clearance_mm: float = 2.0,
+) -> list[dict[str, float]]:
+    """Compute step-by-step peck drilling Z cycles for simulation visualization."""
+    peck = max(0.2, abs(float(peck_depth_mm)))
+    z_cur = float(z_top_mm)
+    z_end = float(z_bottom_mm)
+    cycles: list[dict[str, float]] = []
+    step_num = 1
+    while z_cur > z_end + 1e-5:
+        z_next = max(z_end, z_cur - peck)
+        cycles.append({
+            "peck": float(step_num),
+            "plunge_from_mm": round(z_cur, 3),
+            "plunge_to_mm": round(z_next, 3),
+            "retract_to_mm": round(float(z_top_mm) + float(retract_clearance_mm), 3),
+        })
+        z_cur = z_next
+        step_num += 1
+    return cycles

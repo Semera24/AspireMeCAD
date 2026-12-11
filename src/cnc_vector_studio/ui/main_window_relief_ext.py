@@ -123,9 +123,18 @@ class MainWindowReliefMixin:
                 self.combo_pd_engine.setCurrentIndex(1)
 
     def _on_pro_depth_preview(self) -> None:
-        if self._current_doc is None or (not self._current_doc.paths and self._image_info is None):
+        if not self._has_doc_or_relief_source():
             return
         self._sync_session_from_doc()
+        # Remember exactly which viewport the user was on BEFORE entering 3-Panel Preview!
+        if not getattr(self, "_pro_depth_preview_active", False) and hasattr(self, "canvas_stack"):
+            cur_w = self.canvas_stack.currentWidget()
+            if cur_w is not None and cur_w is not self.relief_clay_view:
+                self._pre_preview_viewport_widget = cur_w
+            elif cur_w is self.relief_clay_view and self.relief_clay_view._layout_meta.get("mode") != "pro_depth_triptych":
+                self._pre_preview_viewport_widget = cur_w
+            else:
+                self._pre_preview_viewport_widget = getattr(self, "vector_view", None)
         try:
             params = self._collect_pro_depth_params()
             vw = max(1080, int(self.relief_clay_view.width()))
@@ -133,6 +142,11 @@ class MainWindowReliefMixin:
             res = self._session.preview_pro_depth_studio(params, width=vw, height=vh)
             self._desktop_relief_preview_spec = res["preview_spec"]
             self._pro_depth_preview_active = True
+            self._pro_depth_last_preview_z_mm = (
+                res["depth_u16"].astype("float32") / 65535.0 * float(params.relief_depth_mm)
+                if res.get("depth_u16") is not None
+                else None
+            )
             pm = QPixmap()
             pm.loadFromData(res["triptych_png_bytes"], "PNG")
             self.relief_clay_view.set_layout_meta({"mode": "pro_depth_triptych"})
@@ -142,29 +156,81 @@ class MainWindowReliefMixin:
         except Exception as exc:
             self.lbl_pd_status.setText(f"Pro Depth Preview error: {exc}")
 
+    def _install_relief_model_wheel_guard(self) -> None:
+        """Prevent accidental mouse-wheel scrolling from changing ANY spinbox, slider, or combo across MainWindow."""
+        from PySide6.QtCore import QEvent, QObject
+        from PySide6.QtWidgets import QAbstractSpinBox, QComboBox, QSlider
+
+        class _WheelLockFilter(QObject):
+            def eventFilter(self, obj: Any, ev: Any) -> bool:  # noqa: N802
+                if ev.type() == QEvent.Type.Wheel and isinstance(obj, (QAbstractSpinBox, QSlider, QComboBox)):
+                    if not obj.hasFocus():
+                        ev.ignore()
+                        return True
+                return False
+
+        self._rm_wheel_filter = _WheelLockFilter(self)
+
+        def _lock_all_children() -> None:
+            for cls in (QAbstractSpinBox, QSlider, QComboBox):
+                for w in self.findChildren(cls):
+                    w.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+                    w.removeEventFilter(self._rm_wheel_filter)
+                    w.installEventFilter(self._rm_wheel_filter)
+
+        _lock_all_children()
+        # Also run once after MainWindow finishes building remaining tabs (2B Mark Areas, CAM, etc.)
+        QTimer.singleShot(0, _lock_all_children)
+
     def _on_pro_depth_apply(self) -> None:
-        if self._current_doc is None or (not self._current_doc.paths and self._image_info is None):
+        from datetime import datetime
+        if not self._has_doc_or_relief_source():
             return
         self._sync_session_from_doc()
         try:
             params = self._collect_pro_depth_params()
             res = self._session.apply_pro_depth_studio(params)
             self._current_doc = self._session.doc
+            ts = datetime.now().strftime("%H:%M:%S")
+            if isinstance(self._current_doc.relief_model, dict):
+                self._current_doc.relief_model["relief_model_applied_stamp"] = (
+                    f"{params.face.upper()} · {params.relief_depth_mm:.2f} mm · {res.get('used_backend', params.backend)} "
+                    f"· Form {int(round(params.overall_form * 100))}% · Detail {int(round(params.fine_detail * 100))}% · Applied {ts}"
+                )
             self._desktop_relief_preview_spec = None
             self._pro_depth_preview_active = False
             self._refresh_desktop_relief_ui()
             face = "back" if self.combo_pd_face.currentIndex() == 1 else "front"
             self._set_desktop_relief_clay_view(face)
-            self.lbl_pd_status.setText(res.get("message", "Applied Pro Depth Map."))
+            msg = (
+                f"✓ APPLIED ({ts}): {params.face.upper()} · {params.relief_depth_mm:.2f} mm · "
+                f"{res.get('used_backend', params.backend)} — Active in Relief Regions & Export."
+            )
+            self.lbl_pd_status.setText(msg)
+            self.lbl_pd_status.setStyleSheet(
+                "font-size: 10px; font-weight: 700; color: #166534; background: #dcfce7; "
+                "border: 1px solid #86efac; border-radius: 4px; padding: 4px 6px;"
+            )
+            if hasattr(self, "statusBar") and self.statusBar() is not None:
+                self.statusBar().showMessage(msg, 8000)
         except Exception as exc:
             self.lbl_pd_status.setText(f"Pro Depth Apply error: {exc}")
+            self.lbl_pd_status.setStyleSheet("font-size: 10px; color: #b91c1c; font-weight: 700;")
 
     def _on_pro_depth_cancel(self) -> None:
         self._desktop_relief_preview_spec = None
         self._pro_depth_preview_active = False
-        self.lbl_pd_status.setText("Pro Depth Studio: Preview cancelled (saved model unchanged).")
-        face = "back" if self.combo_pd_face.currentIndex() == 1 else "front"
-        self._set_desktop_relief_clay_view(self._desktop_relief_view_mode or face)
+        self.lbl_pd_status.setText("Exited 3-Panel Preview — returned to previous view (saved model unchanged).")
+        self.lbl_pd_status.setStyleSheet("font-size: 10px; color: #334155; font-weight: normal;")
+        prev_w = getattr(self, "_pre_preview_viewport_widget", None)
+        if prev_w is not None and hasattr(self, "canvas_stack") and prev_w is not self.relief_clay_view:
+            self.canvas_stack.setCurrentWidget(prev_w)
+            prev_w.show()
+        elif prev_w is self.relief_clay_view and self._has_doc_or_relief_source():
+            face = "back" if self.combo_pd_face.currentIndex() == 1 else "front"
+            self._set_desktop_relief_clay_view(face)
+        else:
+            self._set_active_viewport("2d")
 
     def _on_pro_depth_undo(self) -> None:
         self._desktop_relief_preview_spec = None
@@ -179,12 +245,13 @@ class MainWindowReliefMixin:
 
     def _on_pro_depth_inspect_local_pits(self) -> None:
         """Non-destructively inspect dark-pigment/shadow pits in the selected region (or center detail ROI)."""
-        if self._current_doc is None or not self._current_doc.paths:
+        if not self._has_doc_or_relief_source():
+            self.lbl_pd_status.setText("Inspect Local Pits: Load a project or PNG image first.")
             return
         self._sync_session_from_doc()
         face = "back" if self.combo_pd_face.currentText().strip().lower() == "back" else "front"
         strength = float(self.spin_pd_pit_strength.value()) if hasattr(self, "spin_pd_pit_strength") else 0.72
-        roi_norm = (0.30, 0.28, 0.70, 0.50)
+        roi_norm = (0.30, 0.20, 0.78, 0.56)
         sel = self._desktop_relief_selection
         if isinstance(sel, dict) and sel.get("width_mm") and sel.get("height_mm"):
             eval_res = self._session.get_cached_relief_eval(resolution_mm=0.5)
@@ -199,12 +266,17 @@ class MainWindowReliefMixin:
             y0_n = max(0.0, min(0.95, 1.0 - (cy + hh) / ph))
             y1_n = max(y0_n + 0.05, min(1.0, 1.0 - (cy - hh) / ph))
             roi_norm = (x0_n, y0_n, x1_n, y1_n)
+        use_pending = bool(getattr(self, "_pro_depth_preview_active", False) and getattr(self, "_pro_depth_last_preview_z_mm", None) is not None)
+        override_z = getattr(self, "_pro_depth_last_preview_z_mm", None) if use_pending else None
+        src_lbl = "PENDING Preview" if use_pending else "APPLIED Relief"
         try:
             res = self._session.preview_local_pit_inspection(
                 face=face,
                 roi_norm=roi_norm,
                 pit_suppress_strength=strength,
                 title=f"{face.upper()} Local Detail & Pit Inspection",
+                override_z_td_mm=override_z,
+                source_label=src_lbl,
             )
             pm = QPixmap()
             pm.loadFromData(res["png_bytes"], "PNG")
@@ -217,9 +289,61 @@ class MainWindowReliefMixin:
             self.lbl_pd_status.setText(f"Local Pit Inspection error: {exc}")
 
     def _on_pro_depth_export(self) -> None:
-        if self._current_doc is None or not self._current_doc.paths:
+        import hashlib
+        from datetime import datetime
+        import numpy as _np
+        from cnc_vector_studio.relief.region_layers import export_composited_16bit_and_stl
+
+        if not self._has_doc_or_relief_source():
+            self.lbl_pd_status.setText("Export 16-bit + STL: Load a project or PNG image first.")
             return
         out_dir = QFileDialog.getExistingDirectory(self, "Choose Folder for 16-bit Depth Map + Binary STL")
+        if not out_dir:
+            return
+        self._sync_session_from_doc()
+        try:
+            params = self._collect_pro_depth_params()
+            prev = self._session.preview_pro_depth_studio(params)
+            depth_u16 = prev["depth_u16"]
+            max_z = float(params.relief_depth_mm)
+            z_mm = (depth_u16.astype(_np.float32) / 65535.0) * max_z
+            w_mm = float(prev.get("part_width_mm") or getattr(self._current_doc, "physical_width_mm", 190.0) or 190.0)
+            h_mm = float(prev.get("part_height_mm") or getattr(self._current_doc, "physical_height_mm", 190.0) or 190.0)
+            stem_raw = Path(getattr(self._current_doc, "project_name", "relief") or "relief").stem.replace(" ", "_")
+            ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+            out_p = Path(out_dir)
+            out_png = out_p / f"{stem_raw}_{w_mm:.1f}x{h_mm:.1f}x{max_z:.1f}mm_{ts}_16bit.png"
+            out_stl = out_p / f"{stem_raw}_{w_mm:.1f}x{h_mm:.1f}x{max_z:.1f}mm_{ts}.stl"
+            res = export_composited_16bit_and_stl(
+                z_mm, width_mm=w_mm, height_mm=h_mm, max_z_mm=max_z, out_png_path=out_png, out_stl_path=out_stl
+            )
+            rec = {
+                "project_name": str(getattr(self._current_doc, "project_name", stem_raw)),
+                "width_mm": round(w_mm, 3),
+                "height_mm": round(h_mm, 3),
+                "max_relief_mm": round(max_z, 3),
+                "engine": str(prev.get("used_backend") or params.backend),
+                "invert": bool(params.invert),
+                "png_file": out_png.name,
+                "png_sha256": hashlib.sha256(out_png.read_bytes()).hexdigest(),
+                "stl_file": out_stl.name,
+                "stl_sha256": hashlib.sha256(out_stl.read_bytes()).hexdigest(),
+                "parity_passed": bool(res.get("parity_passed", True)),
+            }
+            (out_p / f"{stem_raw}_{w_mm:.1f}x{h_mm:.1f}x{max_z:.1f}mm_{ts}_record.json").write_text(
+                json.dumps(rec, indent=2), encoding="utf-8"
+            )
+            msg = f"✓ Exported 16-bit PNG + STL + JSON → {out_png.name} ({w_mm:.1f}×{h_mm:.1f}×{max_z:.1f} mm)"
+            self.lbl_pd_status.setText(msg)
+            self.lbl_pd_status.setStyleSheet(
+                "font-size: 10px; font-weight: 700; color: #166534; background: #dcfce7; "
+                "border: 1px solid #86efac; border-radius: 4px; padding: 4px 6px;"
+            )
+            if hasattr(self, "statusBar") and self.statusBar() is not None:
+                self.statusBar().showMessage(msg, 10000)
+        except Exception as exc:
+            self.lbl_pd_status.setText(f"Export 16-bit + STL error: {exc}")
+            self.lbl_pd_status.setStyleSheet("font-size: 10px; color: #b91c1c; font-weight: 700;")
 
     def _on_export_aspire_handoff(self) -> None:
         if self._current_doc is None or not self._current_doc.paths:
@@ -915,7 +1039,7 @@ class MainWindowReliefMixin:
             QMessageBox.warning(self, "Export Mach G-Code", str(exc))
 
     def _set_desktop_relief_clay_view(self, view_mode: str) -> None:
-        if self._current_doc is None or not self._current_doc.paths:
+        if not self._has_doc_or_relief_source():
             return
         self._desktop_relief_view_mode = view_mode
         self._set_active_viewport("relief_clay")
@@ -1177,9 +1301,43 @@ class MainWindowReliefMixin:
             self.statusBar().showMessage(f"3D Orientation: {p} (Az {az:.0f}°, El {el:.0f}°).", 3000)
 
     def _on_desktop_relief_escape_shortcut(self) -> None:
-        """Clear measurement marks, hole highlights, and exit Measure Mode on Esc."""
+        """Single unified global Esc: cancels 2D sculpt, 3-Panel Preview, Paint Brush, Mark Areas, Measure, and Relief Regions nodes/selection."""
+        cancelled_any = False
+        if hasattr(self, "_on_sculpt_escape_shortcut"):
+            try:
+                self._on_sculpt_escape_shortcut()
+            except Exception:
+                pass
+        if getattr(self, "_pro_depth_preview_active", False):
+            self._on_pro_depth_cancel()
+            cancelled_any = True
+        if hasattr(self, "btn_ls_paint") and self.btn_ls_paint.isChecked():
+            self._on_local_sculpt_cancel()
+            cancelled_any = True
+        if (
+            getattr(self, "_desktop_relief_selection", None) is not None
+            or getattr(self, "_desktop_relief_preview_spec", None) is not None
+            or (hasattr(self, "combo_rel_tool") and self.combo_rel_tool.currentIndex() != 0)
+        ):
+            if hasattr(self, "_on_desktop_cancel_mark_areas"):
+                self._on_desktop_cancel_mark_areas()
+                cancelled_any = True
         if hasattr(self, "relief_clay_view") and self.relief_clay_view.isVisible():
-            self._on_desktop_relief_measure_clear()
+            self._on_desktop_relief_measure_clear(silent=cancelled_any)
+        rp = getattr(self, "relief_regions_panel", None) or getattr(self, "_relief_regions_panel", None)
+        if rp is None:
+            for attr in ("_studio_workspace", "studio_workspace", "_workspace"):
+                ws = getattr(self, attr, None)
+                if ws is not None and hasattr(ws, "relief_regions_panel"):
+                    rp = ws.relief_regions_panel
+                    break
+        if rp is not None and hasattr(rp, "deselect_all_and_clean_view"):
+            rsc = getattr(self, "relief_sculpt_canvas", None) or getattr(rp, "_canvas", None)
+            if rsc is not None and rsc.isVisible():
+                if rp.deselect_all_and_clean_view(switch_to_clay=True):
+                    cancelled_any = True
+        if cancelled_any and hasattr(self, "statusBar") and self.statusBar() is not None:
+            self.statusBar().showMessage("Esc: Cleared selection / nodes — showing clean clay.", 4000)
 
     def _on_desktop_relief_measure_mode_changed(self, _idx: int) -> None:
         mode = str(self.combo_rel_measure_mode.currentData() or "orbit")
@@ -1609,13 +1767,33 @@ class MainWindowReliefMixin:
 
     def _on_local_sculpt_toggle(self, checked: bool) -> None:
         if checked:
+            if not self._has_doc_or_relief_source():
+                self.btn_ls_paint.blockSignals(True)
+                self.btn_ls_paint.setChecked(False)
+                self.btn_ls_paint.blockSignals(False)
+                self.lbl_ls_status.setText("Local 3D Sculpt: Load a relief image or project first.")
+                return
             active_face = str(self.combo_rel_active_face.currentData() or "front")
             self._sync_session_from_doc()
+            # If user was on a 3-panel preview or has not applied a relief component yet, initialize applied relief cleanly
+            rm = self._current_doc.relief_model if isinstance(self._current_doc.relief_model, dict) else {}
+            if not (rm.get("components")):
+                try:
+                    params = self._collect_pro_depth_params()
+                    self._session.apply_pro_depth_studio(params)
+                    self._current_doc = self._session.doc
+                except Exception:
+                    pass
+            self._desktop_relief_preview_spec = None
+            self._pro_depth_preview_active = False
             self._session.begin_local_sculpt_preview(active_face)
-            self.relief_clay_view.set_interaction_mode("select")
+            self.relief_clay_view.set_brush_radius_mm(float(self.spin_ls_radius.value()))
+            self.relief_clay_view.set_interaction_mode("brush")
             self._set_desktop_relief_clay_view(active_face)
             brush = str(self.combo_ls_brush.currentData() or "smooth")
-            self.lbl_ls_status.setText(f"Sculpting ({brush}) on {active_face.upper()} — click clay to dab, then Apply or Cancel.")
+            self.lbl_ls_status.setText(
+                f"Sculpting ({brush}, r={self.spin_ls_radius.value():.1f} mm) on {active_face.upper()} clay canvas — click clay to paint, then Apply or Cancel."
+            )
         else:
             self.relief_clay_view.set_interaction_mode("orbit")
 

@@ -182,6 +182,24 @@ def magic_wand_polygon_from_rgb(
         cand[~fg_mask] = 0
     cand[cy, cx] = 1
 
+    # Break thin 1-3 px dark outline bridges (e.g. painted contour lines linking hair to robe folds)
+    # when selecting dark areas so clicking hair stays inside the hair mass.
+    if float(seed_lab[0]) < 85.0:
+        k_open = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+        core = cv2.erode(cand, k_open, iterations=1)
+        if core[cy, cx] == 0:
+            # Seed was near the edge; try a smaller 3x3 bridge-breaker
+            k_small = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
+            core = cv2.erode(cand, k_small, iterations=1)
+        if core[cy, cx] > 0:
+            _, c_lbl = cv2.connectedComponents(core, connectivity=8)
+            s_lbl = int(c_lbl[cy, cx])
+            if s_lbl > 0:
+                seed_core = (c_lbl == s_lbl).astype(np.uint8)
+                regrown = cv2.dilate(seed_core, k_open, iterations=1)
+                cand = (regrown & cand).astype(np.uint8)
+                cand[cy, cx] = 1
+
     # Connected component containing seed (cx, cy)
     num_lbl, labels = cv2.connectedComponents(cand, connectivity=8)
     seed_lbl = int(labels[cy, cx])
@@ -363,6 +381,9 @@ def apply_local_sculpt_brush(
     flatten_ref_mm: float | None = None,
     drag_du: float = 0.0,
     drag_dv: float = 0.0,
+    edge_rgb: np.ndarray | None = None,
+    stroke_ref_rgb: tuple[float, float, float] | None = None,
+    edge_tolerance: float = 42.0,
 ) -> np.ndarray:
     """Apply one soft circular local sculpt brush dab into `sculpt_delta_mm` (returns updated delta array).
 
@@ -396,7 +417,20 @@ def apply_local_sculpt_brush(
     if fg_mask is not None:
         falloff[~fg_mask[y0:y1, x0:x1]] = 0.0
     if constrain_mask is not None:
-        falloff[~(constrain_mask[y0:y1, x0:x1] > 0)] = 0.0
+        cm_f = constrain_mask[y0:y1, x0:x1].astype(np.float32)
+        if float(cm_f.max()) > 1.0:
+            cm_f = cm_f / 255.0
+        # Soften binary region edges so brushing inside a region never leaves a hard step
+        cm_soft = cv2.GaussianBlur(cm_f, (0, 0), sigmaX=max(1.5, rad_px * 0.20))
+        falloff *= np.clip(cm_soft, 0.0, 1.0)
+    if edge_rgb is not None and stroke_ref_rgb is not None and mode in ("raise", "lower", "smooth", "flatten"):
+        patch_rgb = edge_rgb[y0:y1, x0:x1, :3].astype(np.float32)
+        ref = np.array(stroke_ref_rgb, dtype=np.float32).reshape(1, 1, 3)
+        cdist = np.sqrt(np.sum((patch_rgb - ref) ** 2, axis=2))
+        sig_c = max(12.0, float(edge_tolerance))
+        edge_w = np.exp(-0.5 * (cdist / sig_c) ** 2).astype(np.float32)
+        edge_w = cv2.GaussianBlur(edge_w, (0, 0), sigmaX=1.2)
+        falloff *= np.clip(edge_w, 0.0, 1.0)
     if locked_mask is not None:
         falloff[locked_mask[y0:y1, x0:x1]] = 0.0
     if float(falloff.max()) < 1e-4:
@@ -776,7 +810,10 @@ def export_composited_16bit_and_stl(
     # 1. Write 16-bit grayscale PNG (0..65535 -> 0.0..max_z_mm)
     z_clamped = np.clip(z_mm.astype(np.float32), 0.0, float(max_z_mm))
     u16 = np.round((z_clamped / max(1e-5, float(max_z_mm))) * 65535.0).astype(np.uint16)
-    cv2.imwrite(str(out_png_path), u16)
+    ok_enc, buf_png = cv2.imencode(".png", u16)
+    if not ok_enc:
+        raise RuntimeError(f"Failed to encode 16-bit PNG: {out_png_path}")
+    out_png_path.write_bytes(buf_png.tobytes())
 
     # 2. Build Binary STL on regular grid with EXACT endpoint-aligned sampling matching 16-bit PNG pixels
     h_full, w_full = z_clamped.shape
@@ -824,7 +861,7 @@ def export_composited_16bit_and_stl(
         rec.tofile(f)
 
     # 3. Independent Reload & Sampled-Height Parity Verification (PNG vs STL)
-    png_reloaded = cv2.imread(str(out_png_path), cv2.IMREAD_UNCHANGED)
+    png_reloaded = cv2.imdecode(np.fromfile(str(out_png_path), dtype=np.uint8), cv2.IMREAD_UNCHANGED)
     assert png_reloaded is not None and png_reloaded.dtype == np.uint16
     png_z_mm = (png_reloaded.astype(np.float32) / 65535.0) * float(max_z_mm)
 

@@ -203,7 +203,8 @@ class MainWindow(QMainWindow, MainWindowReliefMixin):
 
     def __init__(self) -> None:
         super().__init__()
-        self.setWindowTitle("CNC Vector Studio")
+        from cnc_vector_studio import __version__ as _app_ver
+        self.setWindowTitle(f"CNC Vector Studio v{_app_ver} (v14)")
         self.setMinimumSize(960, 640)
         self.setAcceptDrops(True)
 
@@ -1226,7 +1227,8 @@ class MainWindow(QMainWindow, MainWindowReliefMixin):
         QShortcut(QKeySequence("Shift+F"), self, lambda: self._on_focus_shortcut(True))
         QShortcut(QKeySequence("E"), self, self.btn_edit_mode.toggle)
         QShortcut(QKeySequence("W"), self, self.btn_sculpt_mode.toggle)
-        QShortcut(QKeySequence(Qt.Key.Key_Escape), self, self._on_sculpt_escape_shortcut)
+        # Note: Key_Escape is handled by the single unified self._esc_clear_measure_shortcut
+        # (which also calls _on_sculpt_escape_shortcut) to prevent Qt ambiguous-shortcut silencing.
         QShortcut(QKeySequence(Qt.Key.Key_Return), self, self._on_sculpt_enter_shortcut)
         QShortcut(QKeySequence(Qt.Key.Key_Delete), self, self._on_delete_path)
         QShortcut(QKeySequence(Qt.Key.Key_Backspace), self, self._on_delete_path)
@@ -3671,10 +3673,14 @@ class MainWindow(QMainWindow, MainWindowReliefMixin):
                 or raw_stem
                 or "Cross Project"
             )
+            from cnc_vector_studio import __version__ as _app_ver
+            _ver_tag = f"CNC Vector Studio v{_app_ver} (v14)"
             w = self._current_doc.physical_width_mm
             h = self._current_doc.physical_height_mm
-            self.setWindowTitle(f"CNC Vector Studio — {name}{dirty} [{w:.1f} × {h:.1f} mm]")
+            self.setWindowTitle(f"{_ver_tag} — {name}{dirty} [{w:.1f} × {h:.1f} mm]")
         elif self._current_doc and not self._current_doc.paths:
+            from cnc_vector_studio import __version__ as _app_ver
+            _ver_tag = f"CNC Vector Studio v{_app_ver} (v14)"
             dirty = " *" if getattr(self._current_doc, "is_dirty", False) else ""
             name = getattr(self._current_doc, "project_name", "New Project")
             rm = self._current_doc.relief_model if isinstance(self._current_doc.relief_model, dict) else {}
@@ -3684,13 +3690,15 @@ class MainWindow(QMainWindow, MainWindowReliefMixin):
                 w = self._current_doc.physical_width_mm
                 h = self._current_doc.physical_height_mm
                 reg_note = f" · {len(regs)} Regions" if regs else ""
-                self.setWindowTitle(f"CNC Vector Studio — {name}{dirty} [{w:.0f} × {h:.0f} mm · Relief Source{reg_note}]")
+                self.setWindowTitle(f"{_ver_tag} — {name}{dirty} [{w:.0f} × {h:.0f} mm · Relief Source{reg_note}]")
             else:
-                self.setWindowTitle(f"CNC Vector Studio — {name}{dirty} [Empty]")
+                self.setWindowTitle(f"{_ver_tag} — {name}{dirty} [Empty]")
         elif getattr(self, "_image_info", None):
-            self.setWindowTitle(f"CNC Vector Studio — {self._image_info.source_path.stem} [Raster Reference]")
+            from cnc_vector_studio import __version__ as _app_ver
+            self.setWindowTitle(f"CNC Vector Studio v{_app_ver} (v14) — {self._image_info.source_path.stem} [Raster Reference]")
         else:
-            self.setWindowTitle("CNC Vector Studio")
+            from cnc_vector_studio import __version__ as _app_ver
+            self.setWindowTitle(f"CNC Vector Studio v{_app_ver} (v14)")
 
     def _on_close_project(self) -> None:
         if self._current_doc and getattr(self._current_doc, "is_dirty", False):
@@ -5910,6 +5918,8 @@ class MainWindow(QMainWindow, MainWindowReliefMixin):
             self._pending_project_envelope = None
 
         self._image_info = info
+        if getattr(self, "_session", None) is not None:
+            self._session.image_info = info
         self._current_doc = None
         self._raw_paths = []
         self._undo_stack.clear()
@@ -9284,8 +9294,15 @@ class MainWindow(QMainWindow, MainWindowReliefMixin):
         self.spin_pd_slope.setValue(72.0)
         self.spin_pd_slope.setSuffix("°")
         pd_depth_row.addWidget(self.spin_pd_slope)
-        self.chk_pd_invert = QCheckBox("Invert")
+        self.chk_pd_invert = QCheckBox("Invert entire relief (preview until Apply)")
         self.chk_pd_invert.setStyleSheet("font-size: 10px; font-weight: normal;")
+        self.chk_pd_invert.setToolTip(
+            "Reverses ALL highs and lows across the entire image within 0–max depth (global effect).\n"
+            "Changes ONLY the pending preview until you click Apply."
+        )
+        self.chk_pd_invert.toggled.connect(
+            lambda _c: self._on_pro_depth_preview() if getattr(self, "_pro_depth_preview_active", False) else None
+        )
         pd_depth_row.addWidget(self.chk_pd_invert)
         pd_lay.addLayout(pd_depth_row)
 
@@ -9319,7 +9336,8 @@ class MainWindow(QMainWindow, MainWindowReliefMixin):
         btn_pd_apply = QPushButton("Apply")
         btn_pd_apply.setStyleSheet("font-size: 10px; font-weight: bold; padding: 4px 8px; background: #059669; color: white; border-radius: 4px;")
         btn_pd_apply.clicked.connect(self._on_pro_depth_apply)
-        btn_pd_cancel = QPushButton("Cancel")
+        btn_pd_cancel = QPushButton("✕ Exit Preview")
+        btn_pd_cancel.setToolTip("Exit 3-Panel Preview / Pit Inspection and return to the original/clay view (saved model unchanged).")
         btn_pd_cancel.setStyleSheet("font-size: 10px; padding: 4px 6px;")
         btn_pd_cancel.clicked.connect(self._on_pro_depth_cancel)
         btn_pd_undo = QPushButton("Undo")
@@ -9398,6 +9416,11 @@ class MainWindow(QMainWindow, MainWindowReliefMixin):
         self.spin_ls_radius.setValue(4.5)
         self.spin_ls_radius.setPrefix("Rad ")
         self.spin_ls_radius.setSuffix(" mm")
+        self.spin_ls_radius.valueChanged.connect(
+            lambda v: self.relief_clay_view.set_brush_radius_mm(float(v))
+            if hasattr(self, "relief_clay_view") and hasattr(self.relief_clay_view, "set_brush_radius_mm")
+            else None
+        )
         self.spin_ls_strength = QSpinBox()
         self.spin_ls_strength.setRange(5, 100)
         self.spin_ls_strength.setSingleStep(5)
@@ -9432,6 +9455,7 @@ class MainWindow(QMainWindow, MainWindowReliefMixin):
         self.lbl_ls_status.setStyleSheet("font-size: 10px; color: #4c1d95; font-weight: normal;")
         ls_lay.addWidget(self.lbl_ls_status)
         vw_lay.addWidget(grp_ls)
+        self._install_relief_model_wheel_guard()
 
         # --- Component Manager (Front & Back Editable Relief Components + Cropped Placement) ---
         self._cm_box = QGroupBox("Component Manager (Front & Back)")
@@ -9683,6 +9707,18 @@ class MainWindow(QMainWindow, MainWindowReliefMixin):
         mark_row.addWidget(self.btn_rel_mark_areas)
         mark_row.addWidget(self.chk_rel_align_overlay)
         loc_lay.addLayout(mark_row)
+
+        mark_ctrl_row = QHBoxLayout()
+        self.btn_rel_undo_mark = QPushButton("↺ Undo Mark / Edit")
+        self.btn_rel_undo_mark.setToolTip("Undo the last Lasso/Brush mark, preview, or applied relief edit.")
+        self.btn_rel_undo_mark.clicked.connect(self._on_desktop_undo_mark_areas)
+        self.btn_rel_cancel_mark = QPushButton("✕ Cancel / Clear Mark (Esc)")
+        self.btn_rel_cancel_mark.setStyleSheet("color: #991b1b; font-weight: bold;")
+        self.btn_rel_cancel_mark.setToolTip("Clear current Lasso/Brush selection and return to Orbit / Pan (Esc).")
+        self.btn_rel_cancel_mark.clicked.connect(self._on_desktop_cancel_mark_areas)
+        mark_ctrl_row.addWidget(self.btn_rel_undo_mark)
+        mark_ctrl_row.addWidget(self.btn_rel_cancel_mark)
+        loc_lay.addLayout(mark_ctrl_row)
 
         mode_row = QHBoxLayout()
         self.combo_rel_tool = QComboBox()
@@ -10268,16 +10304,30 @@ class MainWindow(QMainWindow, MainWindowReliefMixin):
         self._current_doc = self._session.doc
         self._set_desktop_relief_clay_view("section")
 
+    def _has_doc_or_relief_source(self) -> bool:
+        if self._current_doc is None:
+            return False
+        if self._current_doc.paths:
+            return True
+        rm = getattr(self._current_doc, "relief_model", None)
+        if isinstance(rm, dict) and (rm.get("relief_source_only") or rm.get("components") or rm.get("pro_depth_backend")):
+            return True
+        return getattr(self, "_image_info", None) is not None
+
     def _on_desktop_mark_areas_clicked(self) -> None:
-        if self._current_doc is None or not self._current_doc.paths:
+        if not self._has_doc_or_relief_source():
             return
         active_face = str(self.combo_rel_active_face.currentData() or "front")
         idx_lasso = self.combo_rel_tool.findData("lasso")
         if idx_lasso >= 0:
             self.combo_rel_tool.setCurrentIndex(idx_lasso)
+        self.relief_clay_view.set_interaction_mode("lasso")
         self._desktop_relief_preview_spec = None
         self._desktop_relief_preview_action = ""
         self._set_desktop_relief_clay_view(active_face)
+        self.lbl_rel_local_sel.setText(
+            f"Mark Areas (LASSO active on {active_face.upper()} clay) — drag a closed loop on the clay, then click Preview or Apply."
+        )
         self.statusBar().showMessage(
             f"Mark Areas active on {active_face.upper()} face — draw a closed outline, or switch to Click / Brush Add / Brush Erase.",
             6000,
@@ -10314,11 +10364,88 @@ class MainWindow(QMainWindow, MainWindowReliefMixin):
             active_face = str(self.combo_rel_active_face.currentData() or "front")
             self._set_desktop_relief_clay_view(active_face)
 
+    def _push_desktop_relief_sel_undo(self) -> None:
+        import copy as _copy
+        stack = getattr(self, "_desktop_relief_sel_undo", None)
+        if stack is None:
+            stack = []
+            self._desktop_relief_sel_undo = stack
+        stack.append(_copy.deepcopy(getattr(self, "_desktop_relief_selection", None)))
+        if len(stack) > 30:
+            del stack[:-30]
+
+    def _on_desktop_cancel_mark_areas(self) -> None:
+        self._push_desktop_relief_sel_undo()
+        self._desktop_relief_selection = None
+        self._desktop_relief_preview_spec = None
+        self._desktop_relief_preview_action = ""
+        if hasattr(self, "combo_rel_tool"):
+            idx = self.combo_rel_tool.findData("orbit")
+            if idx >= 0:
+                self.combo_rel_tool.setCurrentIndex(idx)
+        if hasattr(self, "relief_clay_view"):
+            self.relief_clay_view.set_interaction_mode("orbit")
+        active_face = str(self.combo_rel_active_face.currentData() or "front") if hasattr(self, "combo_rel_active_face") else "front"
+        if hasattr(self, "lbl_rel_local_sel"):
+            self.lbl_rel_local_sel.setText("Mark cleared — Orbit / Pan active. Click Mark Areas or select Lasso/Brush to mark again.")
+        if self._has_doc_or_relief_source() and self._desktop_relief_view_mode in ("front", "back"):
+            self._set_desktop_relief_clay_view(self._desktop_relief_view_mode or active_face)
+        self.statusBar().showMessage("Mark Areas cancelled — returned to Orbit / Pan (Esc).", 4000)
+
+    def _on_desktop_undo_mark_areas(self) -> None:
+        if getattr(self, "_desktop_relief_preview_spec", None) is not None:
+            self._desktop_relief_preview_spec = None
+            self._desktop_relief_preview_action = ""
+            active_face = str(self.combo_rel_active_face.currentData() or "front")
+            if hasattr(self, "lbl_rel_local_sel"):
+                self.lbl_rel_local_sel.setText(f"{active_face.upper()} · Preview undone — previous mark restored.")
+            self._set_desktop_relief_clay_view(self._desktop_relief_view_mode or active_face)
+            self.statusBar().showMessage("Undid local relief preview.", 3500)
+            return
+        stack = getattr(self, "_desktop_relief_sel_undo", None)
+        if stack:
+            prev_sel = stack.pop()
+            self._desktop_relief_selection = prev_sel
+            active_face = str(self.combo_rel_active_face.currentData() or "front")
+            if prev_sel is None:
+                self.lbl_rel_local_sel.setText(f"{active_face.upper()} · Selection undone (no active mark).")
+            else:
+                self.lbl_rel_local_sel.setText(
+                    f"{active_face.upper()} · Restored mark: {prev_sel.get('name', prev_sel.get('kind', 'region'))}"
+                )
+            self._set_desktop_relief_clay_view(self._desktop_relief_view_mode or active_face)
+            self.statusBar().showMessage("Undid last Mark Areas selection.", 3500)
+            return
+        # Fallback: undo last applied relief edit
+        if hasattr(self, "_on_desktop_undo_relief_edit"):
+            self._on_desktop_undo_relief_edit()
+
+    @staticmethod
+    def _chaikin_smooth_closed(pts: list, iterations: int = 2) -> list[list[float]]:
+        cur = [[float(p[0]), float(p[1])] for p in pts]
+        if len(cur) < 4:
+            return cur
+        for _ in range(max(1, iterations)):
+            nxt: list[list[float]] = []
+            n = len(cur)
+            for i in range(n):
+                p0 = cur[i]
+                p1 = cur[(i + 1) % n]
+                nxt.append([0.75 * p0[0] + 0.25 * p1[0], 0.75 * p0[1] + 0.25 * p1[1]])
+                nxt.append([0.25 * p0[0] + 0.75 * p1[0], 0.25 * p0[1] + 0.75 * p1[1]])
+            cur = nxt
+            if len(cur) > 240:
+                step = max(1, len(cur) // 160)
+                cur = cur[::step]
+        return cur
+
     def _on_desktop_relief_lasso_completed(self, pts_mm: list) -> None:
         if not pts_mm or len(pts_mm) < 3:
             return
-        xs = [float(p[0]) for p in pts_mm]
-        ys = [float(p[1]) for p in pts_mm]
+        self._push_desktop_relief_sel_undo()
+        smooth_pts = self._chaikin_smooth_closed(pts_mm, iterations=2)
+        xs = [float(p[0]) for p in smooth_pts]
+        ys = [float(p[1]) for p in smooth_pts]
         cx = 0.5 * (min(xs) + max(xs))
         cy = 0.5 * (min(ys) + max(ys))
         w = max(2.0, max(xs) - min(xs))
@@ -10326,23 +10453,68 @@ class MainWindow(QMainWindow, MainWindowReliefMixin):
         active_face = str(self.combo_rel_active_face.currentData() or "front")
         self._desktop_relief_selection = {
             "kind": "polygon",
-            "name": f"Closed Outline ({w:.1f}×{h:.1f} mm)",
+            "name": f"Smooth Outline ({w:.1f}×{h:.1f} mm)",
             "face": active_face,
             "center_x_mm": round(cx, 3),
             "center_y_mm": round(cy, 3),
             "width_mm": round(w, 3),
             "height_mm": round(h, 3),
-            "polygon_part_mm": [[float(p[0]), float(p[1])] for p in pts_mm],
+            "polygon_part_mm": smooth_pts,
         }
         self._desktop_relief_preview_spec = None
         self._desktop_relief_preview_action = ""
         self.lbl_rel_local_sel.setText(
-            f"{active_face.upper()} · Selected Outline ({len(pts_mm)} pts, {w:.1f}×{h:.1f} mm) — Click Preview or Apply"
+            f"{active_face.upper()} · Smooth Outline ({len(smooth_pts)} pts, {w:.1f}×{h:.1f} mm) — Click Raise/Recess, Undo, or Esc to Cancel"
         )
         self._set_desktop_relief_clay_view(self._desktop_relief_view_mode or active_face)
 
+    def _build_brush_selection_from_dabs(self, dabs: list[tuple[float, float, float]], face: str) -> dict | None:
+        if not dabs:
+            return None
+        import cv2 as _cv2
+        import numpy as _np
+        xs_min = min(x - r for x, y, r in dabs) - 2.0
+        xs_max = max(x + r for x, y, r in dabs) + 2.0
+        ys_min = min(y - r for x, y, r in dabs) - 2.0
+        ys_max = max(y + r for x, y, r in dabs) + 2.0
+        w_mm = max(2.0, xs_max - xs_min)
+        h_mm = max(2.0, ys_max - ys_min)
+        res = max(0.35, max(w_mm, h_mm) / 180.0)
+        gw = max(16, int(round(w_mm / res)) + 4)
+        gh = max(16, int(round(h_mm / res)) + 4)
+        mask = _np.zeros((gh, gw), dtype=_np.uint8)
+        for x, y, r in dabs:
+            px = int(round((x - xs_min) / res))
+            py = int(round((y - ys_min) / res))
+            pr = max(2, int(round(r / res)))
+            _cv2.circle(mask, (px, py), pr, 255, -1)
+        mask = _cv2.GaussianBlur(mask, (5, 5), 0)
+        _, mask = _cv2.threshold(mask, 120, 255, _cv2.THRESH_BINARY)
+        cnts, _ = _cv2.findContours(mask, _cv2.RETR_EXTERNAL, _cv2.CHAIN_APPROX_SIMPLE)
+        poly: list[list[float]] = []
+        if cnts:
+            biggest = max(cnts, key=_cv2.contourArea)
+            eps = max(1.0, 0.008 * _cv2.arcLength(biggest, True))
+            approx = _cv2.approxPolyDP(biggest, eps, True)
+            raw_pts = [[xs_min + float(pt[0][0]) * res, ys_min + float(pt[0][1]) * res] for pt in approx]
+            poly = self._chaikin_smooth_closed(raw_pts, iterations=1) if len(raw_pts) >= 4 else raw_pts
+        cx = 0.5 * (xs_min + xs_max)
+        cy = 0.5 * (ys_min + ys_max)
+        return {
+            "kind": "brush",
+            "name": f"Painted Brush Area ({len(dabs)} dabs, {w_mm:.1f}×{h_mm:.1f} mm)",
+            "face": face,
+            "center_x_mm": round(cx, 3),
+            "center_y_mm": round(cy, 3),
+            "width_mm": round(w_mm, 3),
+            "height_mm": round(h_mm, 3),
+            "radius_mm": round(float(dabs[-1][2]), 3),
+            "brush_dabs": [list(d) for d in dabs],
+            "polygon_part_mm": poly,
+        }
+
     def _on_desktop_relief_part_clicked(self, x_mm: float, y_mm: float) -> None:
-        if self._current_doc is None or not self._current_doc.paths:
+        if not self._has_doc_or_relief_source():
             return
         self._sync_session_from_doc()
         active_face = str(self.combo_rel_active_face.currentData() or "front")
@@ -10350,14 +10522,45 @@ class MainWindow(QMainWindow, MainWindowReliefMixin):
             self._on_local_sculpt_dab(active_face, x_mm, y_mm)
             return
         tool_mode = str(self.combo_rel_tool.currentData() or "select")
+        brush_r = float(self.spin_rel_brush_diam.value()) * 0.5
         if tool_mode == "brush_erase":
-            self._desktop_relief_selection = None
+            self._push_desktop_relief_sel_undo()
+            cur_sel = getattr(self, "_desktop_relief_selection", None)
+            if isinstance(cur_sel, dict) and cur_sel.get("brush_dabs"):
+                kept = [
+                    (float(dx), float(dy), float(dr))
+                    for dx, dy, dr in cur_sel["brush_dabs"]
+                    if ((dx - x_mm) ** 2 + (dy - y_mm) ** 2) ** 0.5 > max(brush_r, dr * 0.6)
+                ]
+                self._desktop_relief_selection = self._build_brush_selection_from_dabs(kept, active_face) if kept else None
+            else:
+                self._desktop_relief_selection = None
             self._desktop_relief_preview_spec = None
             self._desktop_relief_preview_action = ""
-            self.lbl_rel_local_sel.setText(f"{active_face.upper()} · Selection cleared (Brush Erase)")
+            if self._desktop_relief_selection is None:
+                self.lbl_rel_local_sel.setText(f"{active_face.upper()} · Selection cleared (Brush Erase · Undo available)")
+            else:
+                self.lbl_rel_local_sel.setText(f"{active_face.upper()} · {self._desktop_relief_selection.get('name', 'Brush')} (Erased)")
             self._set_desktop_relief_clay_view(self._desktop_relief_view_mode or active_face)
             return
-        brush_r = float(self.spin_rel_brush_diam.value()) * 0.5
+        if tool_mode == "brush":
+            self._push_desktop_relief_sel_undo()
+            cur_sel = getattr(self, "_desktop_relief_selection", None)
+            dabs: list[tuple[float, float, float]] = []
+            if isinstance(cur_sel, dict) and cur_sel.get("face") == active_face and cur_sel.get("brush_dabs"):
+                dabs = [(float(dx), float(dy), float(dr)) for dx, dy, dr in cur_sel["brush_dabs"]]
+            dabs.append((float(x_mm), float(y_mm), float(brush_r)))
+            sel = self._build_brush_selection_from_dabs(dabs, active_face)
+            self._desktop_relief_selection = sel
+            self._desktop_relief_preview_spec = None
+            self._desktop_relief_preview_action = ""
+            if sel is not None:
+                self.lbl_rel_local_sel.setText(
+                    f"{active_face.upper()} · {sel.get('name', 'Brush')} — Raise/Recess, Undo, or Esc to Cancel"
+                )
+            self._set_desktop_relief_clay_view(self._desktop_relief_view_mode or active_face)
+            return
+        self._push_desktop_relief_sel_undo()
         if tool_mode == "select":
             sel = self._session.pick_photo_or_relief_region(x_mm, y_mm, face=active_face)
         else:
@@ -10366,7 +10569,7 @@ class MainWindow(QMainWindow, MainWindowReliefMixin):
                 y_mm,
                 face=active_face,
                 brush_radius_mm=brush_r,
-                prefer_brush=(tool_mode == "brush"),
+                prefer_brush=False,
             )
         self._desktop_relief_selection = sel
         self._desktop_relief_preview_spec = None
@@ -10393,7 +10596,7 @@ class MainWindow(QMainWindow, MainWindowReliefMixin):
         self._set_desktop_relief_clay_view(self._desktop_relief_view_mode or active_face)
 
     def _on_desktop_preview_local_edit(self, action: str = "raise") -> None:
-        if self._current_doc is None or not self._current_doc.paths or not self._desktop_relief_selection:
+        if not self._has_doc_or_relief_source() or not self._desktop_relief_selection:
             return
         import copy as _copy
         import numpy as _np
@@ -10499,7 +10702,7 @@ class MainWindow(QMainWindow, MainWindowReliefMixin):
                 self._on_desktop_apply_relief_transform()
 
     def _on_desktop_apply_local_edit(self, action: str, stay_in_current_view: bool = False) -> dict | None:
-        if self._current_doc is None or not self._current_doc.paths:
+        if not self._has_doc_or_relief_source():
             return None
         if not self._desktop_relief_selection:
             QMessageBox.information(self, "Local Relief Edit", "Select a contour or brush a region on the relief first.")

@@ -1120,7 +1120,7 @@ class ComponentAssemblyPanel(QWidget):
             self,
             "Import 3D Relief Component(s) (PNG / TIFF / STL / OBJ)",
             start_dir,
-            "3D Relief Files (*.png *.tif *.tiff *.stl *.obj);;All Files (*)",
+            "3D Relief Files (*.png *.webp *.tif *.tiff *.stl *.obj);;All Files (*)",
         )
         if paths:
             remember_dialog_dir("assembly_import", paths[0])
@@ -1852,7 +1852,7 @@ class ComponentAssemblyPanel(QWidget):
                 parent_dlg,
                 "Choose 16-bit Height Map (PNG/TIFF) or 3D Mesh (STL/OBJ)",
                 str(Path.home()),
-                "Relief Clipart (*.png *.tif *.tiff *.stl *.obj);;All Files (*)",
+                "Relief Clipart (*.png *.webp *.tif *.tiff *.stl *.obj);;All Files (*)",
             )
             if not fp:
                 return None

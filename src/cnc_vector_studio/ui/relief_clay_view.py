@@ -66,6 +66,8 @@ class ReliefClayViewWidget(QWidget):
 
         self.interaction_mode: str = "orbit"  # orbit|select|brush|brush_erase|lasso|move|section|measure_point|measure_span|measure_hole
         self._layout_meta: dict[str, Any] = {}
+        self._hover_pos: QPoint | None = None
+        self._brush_radius_mm: float = 4.5
         self._is_dragging: bool = False
         self._last_mouse_pos: QPoint | None = None
         self._drag_start_part_mm: tuple[float, float] | None = None
@@ -177,6 +179,10 @@ class ReliefClayViewWidget(QWidget):
             self.setCursor(Qt.CursorShape.SizeAllCursor)
         else:
             self.setCursor(Qt.CursorShape.OpenHandCursor)
+        self.update()
+
+    def set_brush_radius_mm(self, radius_mm: float) -> None:
+        self._brush_radius_mm = max(1.0, float(radius_mm))
         self.update()
 
     def set_layout_meta(self, meta: dict[str, Any] | None) -> None:
@@ -675,6 +681,20 @@ class ReliefClayViewWidget(QWidget):
             painter.setPen(QPen(QColor("#0f172a") if is_light_bg else QColor("#f8fafc")))
             painter.drawText(QRectF(12.0, 10.0, bw, 22.0), Qt.AlignmentFlag.AlignCenter, badge)
 
+        # Draw visible physical-scale brush cursor circle when painting/sculpting on clay
+        if self.interaction_mode in ("brush", "brush_erase") and self._hover_pos is not None:
+            pw_mm = max(10.0, float(self._layout_meta.get("part_w_mm", 190.0) or 190.0))
+            img_w_px = float(self._pixmap.width()) if (self._pixmap and not self._pixmap.isNull()) else float(max(1, self.width()))
+            px_per_mm = (img_w_px / pw_mm) * float(self.zoom_factor)
+            rad_px = max(8.0, min(140.0, float(self._brush_radius_mm) * px_per_mm))
+            col = QColor("#a855f7") if self.interaction_mode == "brush" else QColor("#ef4444")
+            painter.setPen(QPen(col, 2.0, Qt.PenStyle.SolidLine))
+            painter.setBrush(QColor(col.red(), col.green(), col.blue(), 32))
+            painter.drawEllipse(QPointF(self._hover_pos), rad_px, rad_px)
+            painter.setPen(QPen(QColor("#ffffff"), 1.0, Qt.PenStyle.DashLine))
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.drawEllipse(QPointF(self._hover_pos), max(4.0, rad_px - 2.0), max(4.0, rad_px - 2.0))
+
     def _toolpath_sim_uv_at_pos(self, pos: QPointF) -> tuple[float, float] | None:
         if self._layout_meta.get("mode") != "toolpath_sim" or not self._pixmap or self._pixmap.isNull():
             return None
@@ -837,11 +857,17 @@ class ReliefClayViewWidget(QWidget):
                     self.measure_clicked.emit(pt_mm[0], pt_mm[1])
                 self._is_dragging = False
                 return
-            if self.interaction_mode in ("select", "brush", "brush_erase"):
+            if self.interaction_mode == "select":
                 pt_mm = self.widget_pos_to_part_mm(event.pos())
                 if pt_mm is not None:
                     self.part_clicked.emit(pt_mm[0], pt_mm[1])
                 self._is_dragging = False
+                return
+            if self.interaction_mode in ("brush", "brush_erase"):
+                pt_mm = self.widget_pos_to_part_mm(event.pos())
+                if pt_mm is not None:
+                    self._last_brush_dab_pos = event.pos()
+                    self.part_clicked.emit(pt_mm[0], pt_mm[1])
                 return
             elif self.interaction_mode == "lasso":
                 pt_mm = self.widget_pos_to_part_mm(event.pos())
@@ -854,6 +880,9 @@ class ReliefClayViewWidget(QWidget):
                 return
 
     def mouseMoveEvent(self, event: QMouseEvent) -> None:  # noqa: N802
+        self._hover_pos = event.pos()
+        if self.interaction_mode in ("brush", "brush_erase"):
+            self.update()
         if not self._is_dragging or not self._last_mouse_pos:
             uv = self._toolpath_sim_uv_at_pos(event.position())
             if uv is not None:
@@ -873,6 +902,14 @@ class ReliefClayViewWidget(QWidget):
             sec_hit = self._hit_test_section(event.pos())
             if sec_hit is not None:
                 self.section_interacted.emit(sec_hit[0], sec_hit[1], sec_hit[2])
+        elif self.interaction_mode in ("brush", "brush_erase"):
+            last_p = getattr(self, "_last_brush_dab_pos", None)
+            if last_p is None or (abs(event.pos().x() - last_p.x()) + abs(event.pos().y() - last_p.y())) >= 14:
+                pt_mm = self.widget_pos_to_part_mm(event.pos())
+                if pt_mm is not None:
+                    self._last_brush_dab_pos = event.pos()
+                    self.part_clicked.emit(pt_mm[0], pt_mm[1])
+            self.update()
         elif self.interaction_mode == "lasso":
             pt_mm = self.widget_pos_to_part_mm(event.pos())
             if pt_mm is not None:

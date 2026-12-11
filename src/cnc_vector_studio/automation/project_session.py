@@ -7084,9 +7084,22 @@ class ProjectSession:
             for cp in (getattr(self.image_info, "source_path", None), getattr(self.image_info, "normalized_rgba_path", None)):
                 if cp:
                     cands.append(Path(cp))
+        if face_k == "front" and self.doc is not None:
+            doc_img = getattr(self.doc, "image_path", None)
+            if doc_img:
+                cands.append(Path(doc_img))
+            rm_d = getattr(self.doc, "relief_model", None)
+            if isinstance(rm_d, dict):
+                rso = rm_d.get("relief_source_only")
+                if isinstance(rso, dict) and rso.get("source_image_path"):
+                    cands.append(Path(str(rso["source_image_path"])))
         for cp in cands:
             if cp.exists() and cp.is_file():
-                im_b = _cv2.imread(str(cp), _cv2.IMREAD_COLOR)
+                try:
+                    import numpy as _np
+                    im_b = _cv2.imdecode(_np.fromfile(str(cp), dtype=_np.uint8), _cv2.IMREAD_COLOR)
+                except Exception:
+                    im_b = _cv2.imread(str(cp), _cv2.IMREAD_COLOR)
                 if im_b is not None:
                     rgb_i = _cv2.cvtColor(im_b, _cv2.COLOR_BGR2RGB)
                     if face_k == "front" and "color_src_" not in cp.name:
@@ -7341,6 +7354,16 @@ class ProjectSession:
             "params": shaped["params"],
         }
 
+    def _has_geometry_or_relief_source(self) -> bool:
+        if self.doc is None:
+            return False
+        if self.doc.paths:
+            return True
+        rm = getattr(self.doc, "relief_model", None)
+        if isinstance(rm, dict) and (rm.get("relief_source_only") or rm.get("components") or rm.get("pro_depth_backend")):
+            return True
+        return self.image_info is not None
+
     def preview_local_pit_inspection(
         self,
         *,
@@ -7349,53 +7372,72 @@ class ProjectSession:
         pit_suppress_strength: float = 0.72,
         pit_threshold_mm: float = 0.18,
         title: str = "Local Detail & Pit Inspection",
+        override_z_td_mm: Any = None,
+        source_label: str = "APPLIED Relief",
     ) -> dict[str, Any]:
         """Non-destructively inspect dark-pigment / cast-shadow pits in any normalized ROI on Front or Back.
 
         Does NOT modify the saved document or mark `is_dirty`.
         """
+        import numpy as _np
         from cnc_vector_studio.relief.pro_depth_studio import (
             inspect_and_protect_local_pits,
             render_local_pit_inspection_png,
         )
 
-        if self.doc is None or not self.doc.paths:
-            raise RuntimeError("No geometry loaded.")
-        eval_res = self.get_cached_relief_eval(resolution_mm=0.5)
+        if not self._has_geometry_or_relief_source():
+            raise RuntimeError("No geometry or relief source image loaded.")
         orig_rgb = self._load_pro_depth_face_rgb(face)
-        # Convert CAD bottom-up grids to top-down image orientation matching orig_rgb
-        if str(face).lower() == "back":
-            z_td = (float(eval_res.back_field_z_mm) - eval_res.z_back_mm[::-1, :]).astype("float32")
-            z_td = z_td[:, ::-1]
-            m_td = eval_res.wood_mask[::-1, ::-1]
+        if override_z_td_mm is not None:
+            z_td = _np.asarray(override_z_td_mm, dtype=_np.float32)
+            m_td = z_td > 1e-4
+            pw_mm = float(getattr(self.doc, "physical_width_mm", 190.0) or 190.0)
+            step_mm = pw_mm / float(max(1, z_td.shape[1]))
         else:
-            z_td = (eval_res.z_front_mm[::-1, :] - float(eval_res.front_field_z_mm)).astype("float32")
-            m_td = eval_res.wood_mask[::-1, :]
+            eval_res = self.get_cached_relief_eval(resolution_mm=0.5)
+            # Convert CAD bottom-up grids to top-down image orientation matching orig_rgb
+            if str(face).lower() == "back":
+                z_td = (float(eval_res.back_field_z_mm) - eval_res.z_back_mm[::-1, :]).astype("float32")
+                z_td = z_td[:, ::-1]
+                m_td = eval_res.wood_mask[::-1, ::-1]
+            else:
+                z_td = (eval_res.z_front_mm[::-1, :] - float(eval_res.front_field_z_mm)).astype("float32")
+                m_td = eval_res.wood_mask[::-1, :]
+            step_mm = float(eval_res.step_mm)
 
         res = inspect_and_protect_local_pits(
             orig_rgb,
             z_td,
             m_td,
             roi_norm=roi_norm,
-            step_mm=float(eval_res.step_mm),
+            step_mm=step_mm,
             pit_suppress_strength=float(pit_suppress_strength),
             pit_threshold_mm=float(pit_threshold_mm),
         )
-        png_bytes = render_local_pit_inspection_png(res, title=title)
+        png_bytes = render_local_pit_inspection_png(res, title=f"{title} ({source_label})")
+        if int(res["pit_count"]) == 0:
+            summary = (
+                f"[PREVIEW · {source_label}] {title}: None found (0 pits above {pit_threshold_mm:.2f} mm threshold) — "
+                f"non-destructive inspection only."
+            )
+        else:
+            summary = (
+                f"[PREVIEW · {source_label}] {title}: {res['pit_count']} pits flagged "
+                f"(threshold {pit_threshold_mm:.2f} mm, {res['flagged_area_mm2']:.1f} mm²) | "
+                f"Max pit drop {res['max_pit_drop_before_mm']:.2f} → {res['max_pit_drop_after_mm']:.2f} mm "
+                f"(-{res['pit_reduction_pct']:.0f}%) | Non-pit drift {res['non_pit_mean_delta_mm']:.4f} mm"
+            )
         return {
             "png_bytes": png_bytes,
+            "source_label": source_label,
+            "pit_threshold_mm": float(pit_threshold_mm),
             "pit_count": res["pit_count"],
             "flagged_area_mm2": res["flagged_area_mm2"],
             "max_pit_drop_before_mm": res["max_pit_drop_before_mm"],
             "max_pit_drop_after_mm": res["max_pit_drop_after_mm"],
             "pit_reduction_pct": res["pit_reduction_pct"],
             "non_pit_mean_delta_mm": res["non_pit_mean_delta_mm"],
-            "summary_text": (
-                f"[PREVIEW — Non-Destructive] {title}: {res['pit_count']} dark-pigment/shadow pits flagged "
-                f"({res['flagged_area_mm2']:.1f} mm²) | Max pit drop {res['max_pit_drop_before_mm']:.2f} → "
-                f"{res['max_pit_drop_after_mm']:.2f} mm (-{res['pit_reduction_pct']:.0f}%) | "
-                f"Non-pit ridges drift {res['non_pit_mean_delta_mm']:.4f} mm"
-            ),
+            "summary_text": summary,
         }
 
     def apply_pro_depth_studio(self, params: Any) -> dict[str, Any]:
@@ -7413,21 +7455,31 @@ class ProjectSession:
 
         self._record_undo(f"Apply Pro Depth Map ({p.face.upper()}, {p.relief_depth_mm:.2f} mm)")
         spec_cur = self._ensure_relief_spec()
+        pw_apply = float(prev.get("part_width_mm") or getattr(self.doc, "physical_width_mm", 190.0) or 190.0)
+        ph_apply = float(prev.get("part_height_mm") or getattr(self.doc, "physical_height_mm", 190.0) or 190.0)
         spec_applied = self._build_pro_depth_spec_copy(
-            spec_cur, p.face, final_png, p.relief_depth_mm, prev["part_width_mm"], prev["part_height_mm"]
+            spec_cur, p.face, final_png, p.relief_depth_mm, pw_apply, ph_apply
         )
-        self.doc.relief_model = spec_applied.to_dict()
+        prev_rm = dict(self.doc.relief_model) if isinstance(self.doc.relief_model, dict) else {}
+        merged_rm = dict(prev_rm)
+        merged_rm.update(spec_applied.to_dict())
+        merged_rm["pro_depth_backend"] = str(prev.get("used_backend") or p.backend)
+        merged_rm["max_relief_mm"] = float(p.relief_depth_mm)
+        merged_rm["relief_shape_pct"] = int(round(float(p.overall_form) * 100.0))
+        merged_rm["relief_detail_pct"] = int(round(float(p.fine_detail) * 100.0))
+        self.doc.relief_model = merged_rm
         eval_final = evaluate_relief_model(self.doc, spec=spec_applied, resolution_override_mm=0.60)
         return {
             "success": True,
             "face": p.face,
             "asset_path": str(final_png),
-            "before_min_web_mm": prev["before_min_web_mm"],
+            "before_min_web_mm": float(prev.get("before_min_web_mm", 0.0) or 0.0),
             "after_min_web_mm": round(float(eval_final.min_remaining_thickness_mm), 2),
             "open_through_holes": int(eval_final.intentional_hole_count),
             "part_width_mm": round(float(eval_final.part_width_mm), 3),
             "part_height_mm": round(float(eval_final.part_height_mm), 3),
-            "used_backend": prev["used_backend"],
+            "used_backend": str(prev.get("used_backend") or p.backend),
+            "message": f"Applied Pro Depth Map ({p.face.upper()}, {p.relief_depth_mm:.2f} mm, {prev.get('used_backend') or p.backend}).",
         }
 
     def export_pro_depth_16bit_and_stl(
@@ -7895,8 +7947,8 @@ class ProjectSession:
 
     def get_cached_relief_eval(self, resolution_mm: float = 0.5) -> Any:
         """Return the cached ReliefEvaluationResult (recomputing only if geometry/spec changed)."""
-        if self.doc is None or not self.doc.paths:
-            raise RuntimeError("No geometry loaded.")
+        if not self._has_geometry_or_relief_source():
+            raise RuntimeError("No geometry or relief source image loaded.")
         import hashlib as _hl
         import json as _js
         from cnc_vector_studio.relief.engine import evaluate_relief_model
